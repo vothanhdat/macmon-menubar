@@ -304,6 +304,20 @@ final class HistoryStore {
         return r - l - 1 <= maxHole ? left : .nan
     }
 
+    /// Mean of series `s` over the `seconds` up to `end`, from the 10 s buckets (the last hour);
+    /// NaN without data there. For estimates that would jump with every reading (battery time).
+    func average(series s: Series, seconds: TimeInterval, endingAt end: TimeInterval) -> Float {
+        let t = 2, b = Self.tiers[t].bucket
+        let last = Int64((end / b).rounded(.up)) - 1, first = Int64(((end - seconds) / b).rounded(.down))
+        guard first <= last else { return .nan }
+        var sum: Float = 0, n: Float = 0
+        for i in first...last {
+            let v = avgValue(t, s.rawValue, i)
+            if v.isFinite { sum += v; n += 1 }
+        }
+        return n > 0 ? sum / n : .nan
+    }
+
     /// Start time of bucket `i` in the window used by `window(tier:...)`.
     func bucketStart(tier t: Int, index i: Int, now: TimeInterval) -> TimeInterval {
         let tier = Self.tiers[t]

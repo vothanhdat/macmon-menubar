@@ -297,8 +297,8 @@ private func window(_ h: HistoryStore, _ tier: Int, _ series: Series = .cpu, now
         #expect(down == .netOut)
         var s = Sample()
         s.netIn = 0.014; s.netOut = 1.24
-        #expect(row.text({ s.value($0) }, s).main == "↓ 14K · ↑ 1.2M/s")
+        #expect(row.text({ s.value($0) }, s, .init(latest: s) { s.value($0) }).main == "↓ 14K · ↑ 1.2M/s")
         // A macmon older than 0.12 reports no network: dashes, not zeros.
-        #expect(row.text({ Sample().value($0) }, nil).main == "↓ – · ↑ –/s")
+        #expect(row.text({ Sample().value($0) }, nil, .init(latest: nil) { _ in .nan }).main == "↓ – · ↑ –/s")
     }
 }

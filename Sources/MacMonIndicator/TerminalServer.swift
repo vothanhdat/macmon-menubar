@@ -340,13 +340,17 @@ extension TerminalServer {
         let s = Settings.shared
         let thresholds = s.thresholds, fit = s.zoomCharts
         let value: (Series) -> Float = { latest?.value($0) ?? .nan }
+        let context = ChartsView.TextContext(latest: latest) { s in
+            let a = history.average(series: s, seconds: ChartsView.steadySpan, endingAt: now)
+            return a.isFinite ? a : value(s)
+        }
 
         var avg: [Float] = [], mx: [Float] = [], avg2: [Float] = [], mx2: [Float] = []
         var charts: [Chart] = []
         for row in ChartsView.rows(for: s.chartIDs, hasBattery: hasBattery, fanCount: latest?.fanCount ?? 0) {
             history.window(tier: tier, series: row.series, now: now, avg: &avg, max: &mx)
             let r = ChartsView.range(row.scale, avg, mx, latest: latest, fit: fit)
-            let text = row.text(value, latest)
+            let text = row.text(value, latest, context)
             let limit = row.limit?(thresholds, latest)
             var c = Chart(id: row.id.rawValue, title: row.title, shape: "up", color: colorName(row.color),
                           color2: row.color2.map(colorName), main: text.main, detail: text.detail,

@@ -37,9 +37,9 @@ _Screenshots use demo history and demo process names._
   second. Many small reads or writes (a big `git status`, an indexer, a package install) can slow
   the whole Mac while the MB/s stay low; the **Disk ops** chart shows them.
 - **Two-in-one charts**: **Battery & time** is the battery level with each bar colored by what the
-  battery did then (draining, charging, or neither), and macOS's estimate of the time to empty or
-  to full. **Temp & fans** is the temperature with the fans' speed as a line over it, so you see the
-  fans answer the heat.
+  battery did then (draining, charging, or neither), and the time to empty or to full: macOS's
+  estimate now, the app's own on earlier bars and while charging is on hold. **Temp & fans** is
+  the temperature with the fans' speed as a line over it, so you see the fans answer the heat.
 - **Network** received and sent per second, over Ethernet and Wi-Fi, as a chart and as a menu bar
   value.
 - **Process History** (in the menu): every 5 minutes, in the background, the app adds up what each
@@ -388,9 +388,17 @@ sudo rm -f /Library/LaunchDaemons/local.MacMonIndicator.helper.plist /Library/Pr
 - **Battery & time** charts the same level. Its bars are orange while the battery drained, green
   while it charged, and grey when it did neither (full, or charging on hold, as Optimized Battery
   Charging does at 80%). Beside it is the time macOS's battery menu and `pmset -g batt` show:
-  "3h 05m left", "48m to full", "not charging", "full", or "calculating" for a minute or so after
-  you plug in or out. The estimate is only for now; hovering an earlier moment shows the level and
-  the watts then. Where the label row is too short, the watts give way to the time.
+  "3h 05m left", "48m to full" or "full". Where macOS has none, the app works out its own, marked
+  with a "~": while charging is on hold, how long the battery would last if you unplugged now
+  ("~7h 30m if unplugged"), and in the minute macOS is still calculating after you plug in or out.
+  Hovering an earlier bar shows the app's estimate for then ("~2h 10m left", "~45m to full"). It is
+  the energy left, or still to add (the level × the battery's capacity in Wh, from its full-charge
+  mAh), over the watts averaged over 2 minutes, or over the bar where a bar is longer: the Mac's
+  own watts while draining or on hold (on battery they match the drain within a few percent, and
+  they don't flip when you plug in or out), the battery's while charging. It takes the watts as
+  they are, so near full, where charging slows, its "to full" comes out early. Other Macs send
+  their capacity too; one running an older version shows no time on its earlier bars. Where the
+  label row is too short, the watts go first, then the words after the time ("~7h 30m").
 - **Temp & fans** is the Temp chart with the fans' speed as a blue line, from 0 to their top speed
   (labelled at the top right); with two fans it follows the faster one. Fans that are off run
   along the bottom. On a Mac without fans it is the Temp chart. The terminal view shows these two

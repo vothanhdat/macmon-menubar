@@ -526,7 +526,7 @@ enum SnapshotMode {
         var s = Sample()
         s.cpu = 9; s.ecpu = 14; s.pcpu = 6; s.gpu = 5; s.ramUsedGB = 15.1; s.ramTotalGB = 24; s.swapUsedGB = 0
         s.sysPower = 9.1; s.cpuPower = 0.9; s.gpuPower = 0.2; s.batteryW = -7.9; s.batteryPct = 43
-        s.batteryMinutes = 185; s.onAC = false
+        s.batteryMinutes = 185; s.batteryWh = 70; s.onAC = false
         s.cpuTemp = 42; s.gpuTemp = 41; s.fan0 = 0; s.fan1 = 0; s.fanMax = 5777; s.fanCount = 2
         s.diskRead = 0.1; s.diskWrite = 0.3; s.diskReadOps = 2; s.diskWriteOps = 96
         s.netIn = 0.014; s.netOut = 0.006

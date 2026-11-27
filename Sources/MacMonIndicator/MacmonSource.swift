@@ -211,6 +211,7 @@ private final class LineReader {
             s.batteryPct = b.pct
             s.onAC = b.onAC
             s.batteryMinutes = b.minutes
+            s.batteryWh = Battery.capacityWh.map { Float($0) } ?? .nan
         }
         return s
     }

@@ -68,8 +68,9 @@ final class ChartsView: NSView {
         let scale: Scale
         let color: NSColor
         let color2: NSColor?
-        /// Main value (e.g. "9.1W") and optional details (e.g. "CPU 0.9 · GPU 0.2").
-        let text: (_ value: (Series) -> Float, _ live: Sample?) -> (main: String, detail: String?)
+        /// Main value (e.g. "9.1W") and optional details (e.g. "CPU 0.9 · GPU 0.2"), from the values
+        /// at the hovered moment or now; `live` is the reading now, nil while hovering.
+        let text: (_ value: (Series) -> Float, _ live: Sample?, _ context: TextContext) -> (main: String, detail: String?)
         /// Formats axis labels: the data's min/max on smart-scaled charts, the scale on charts whose
         /// scale isn't a fixed full range (see `labelsScale`) and on a zoomed chart.
         private(set) var axisLabel: ((Float) -> String)?
@@ -79,11 +80,14 @@ final class ChartsView: NSView {
         private(set) var line: Line?
         /// Colors each bar by another value in the same bucket.
         private(set) var barColors: BarColors?
+        /// A shorter form of the details' first part, for a label row too short for it (Battery &
+        /// time: the time without "left" or "if unplugged"); nil when there is none.
+        private(set) var shorten: ((String) -> String?)?
 
         var title: String { id.title }
 
         init(id: ChartID, series: Series, shape: Shape, scale: Scale, color: NSColor, color2: NSColor?,
-             text: @escaping (_ value: (Series) -> Float, _ live: Sample?) -> (main: String, detail: String?)) {
+             text: @escaping (_ value: (Series) -> Float, _ live: Sample?, _ context: TextContext) -> (main: String, detail: String?)) {
             self.id = id; self.series = series; self.shape = shape; self.scale = scale
             self.color = color; self.color2 = color2; self.text = text
         }
@@ -96,7 +100,19 @@ final class ChartsView: NSView {
         }
         func with(line: Line) -> Row { var r = self; r.line = line; return r }
         func with(barColors: BarColors) -> Row { var r = self; r.barColors = barColors; return r }
+        func with(shorten: @escaping (String) -> String?) -> Row { var r = self; r.shorten = shorten; return r }
     }
+
+    /// What a row's text can use besides the values at that moment.
+    struct TextContext {
+        /// The newest reading, also while hovering: for what hardly changes, like the battery's capacity.
+        var latest: Sample?
+        /// The value over the 2 minutes up to that moment (over its bar, where a bar is longer):
+        /// for estimates that would jump with every reading. Without that history, the value itself.
+        var steady: (Series) -> Float
+    }
+    /// How far back `TextContext.steady` looks.
+    static let steadySpan: TimeInterval = 120
 
     /// A line over an upward chart's bars (Temp & fans: the fans' speed over the temperature), on
     /// its own scale, labelled in its color at the top right. With several series it follows the
@@ -821,20 +837,32 @@ final class ChartsView: NSView {
 
     /// Values at the hovered moment, or live.
     private func values(_ row: Row, now: TimeInterval, thresholds: Thresholds) -> Values {
-        let value: (Series) -> Float, live: Sample?
+        let value: (Series) -> Float, live: Sample?, steady: (Series) -> Float
         let dataTier = viewport(now).tier
         if let h = hoverIndex, h >= Self.firstUnsynced(tier: dataTier, syncedUntil: syncedUntil, now: now) {
             value = { _ in .nan } // after another Mac's copy: nothing yet
             live = nil
+            steady = value
         } else if let h = hoverIndex, let history {
-            value = { history.value(tier: dataTier, series: $0, index: h, now: now) }
+            let v: (Series) -> Float = { history.value(tier: dataTier, series: $0, index: h, now: now) }
+            let bucket = HistoryStore.tiers[dataTier].bucket
+            let end = history.bucketStart(tier: dataTier, index: h, now: now) + bucket
+            value = v
             live = nil
+            steady = bucket >= Self.steadySpan ? v : { s in
+                let a = history.average(series: s, seconds: Self.steadySpan, endingAt: end)
+                return a.isFinite ? a : v(s)
+            }
         } else {
-            let l = latest
+            let l = latest, history = history
             value = { l?.value($0) ?? .nan }
             live = l
+            steady = { s in
+                let a = history?.average(series: s, seconds: Self.steadySpan, endingAt: now) ?? .nan
+                return a.isFinite ? a : (l?.value(s) ?? .nan)
+            }
         }
-        let t = row.text(value, live)
+        let t = row.text(value, live, TextContext(latest: latest, steady: steady))
         let hot = row.limit?(thresholds, latest).map { value(row.series) >= $0 } ?? false
         switch layout.value {
         case .chart: return Values(chip: [t.main, t.detail].compactMap { $0 }.joined(separator: " · "), hot: hot)
@@ -911,7 +939,10 @@ final class ChartsView: NSView {
         var parts = v.labelDetail?.components(separatedBy: " · ") ?? []
         var detail: String? { parts.isEmpty ? nil : parts.joined(separator: " · ") }
         var detailW: CGFloat { detail.map { ($0 as NSString).size(withAttributes: detailAttrs).width } ?? 0 }
-        while !parts.isEmpty, right - detailW < titleEnd { parts.removeLast() }
+        // Where it's too long: the last parts go, and then the first one's shorter form, if it has one.
+        while !parts.isEmpty, right - detailW < titleEnd {
+            if parts.count == 1, let short = c.row.shorten?(parts[0]), short != parts[0] { parts[0] = short } else { parts.removeLast() }
+        }
         guard mainW + detailW > 0 else { return nil }
         let detailX = right - detailW
         return LabelLine(rect: CGRect(x: detailX, y: c.origin.y - 0.5, width: c.chart.maxX - detailX, height: 13),
@@ -1262,7 +1293,6 @@ final class ChartsView: NSView {
 
 extension ChartsView {
     /// Battery watts this close to 0 count as neither charging nor draining (full, or on hold).
-    private static let batteryIdle: Float = 0.5
 
     private static func rpm(_ v: Float) -> String { v.isFinite ? "\(Int(v.rounded())) rpm" : Fmt.dash }
 
@@ -1278,84 +1308,90 @@ extension ChartsView {
         ids.compactMap { id -> Row? in
             switch id {
             case .cpu:
-                return Row(id: id, series: .cpu, shape: .up, scale: .fixed(100), color: .systemIndigo, color2: nil) { v, _ in
+                return Row(id: id, series: .cpu, shape: .up, scale: .fixed(100), color: .systemIndigo, color2: nil) { v, _, _ in
                     let e = v(.ecpu), p = v(.pcpu)
                     return (Fmt.pct(v(.cpu)), e.isFinite && p.isFinite ? "E \(Int(e.rounded())) · P \(Int(p.rounded()))" : nil)
                 }.with(axis: Fmt.pct, limit: { t, _ in t.cpu })
             case .gpu:
-                return Row(id: id, series: .gpu, shape: .up, scale: .fixed(100), color: .systemIndigo, color2: nil) { v, _ in
+                return Row(id: id, series: .gpu, shape: .up, scale: .fixed(100), color: .systemIndigo, color2: nil) { v, _, _ in
                     (Fmt.pct(v(.gpu)), nil)
                 }.with(axis: Fmt.pct, limit: { t, _ in t.gpu })
             case .ram:
-                return Row(id: id, series: .ram, shape: .up, scale: .smart(minSpan: 2, otherwise: .ramTotal), color: .systemGreen, color2: nil) { v, live in
+                return Row(id: id, series: .ram, shape: .up, scale: .smart(minSpan: 2, otherwise: .ramTotal), color: .systemGreen, color2: nil) { v, live, _ in
                     var main = Fmt.gb(v(.ram))
                     if let total = live?.ramTotalGB, total.isFinite { main += " / " + Fmt.gb(total) }
                     let sw = v(.swap)
                     return (main, sw.isFinite && sw > 0.05 ? "swap " + Fmt.gb(sw) : nil)
                 }.with(axis: Fmt.gb, limit: { t, s in s.map { $0.ramTotalGB * t.ram / 100 } })
             case .power:
-                return Row(id: id, series: .sysPower, shape: .up, scale: .auto(min: 10), color: .systemOrange, color2: nil) { v, _ in
+                return Row(id: id, series: .sysPower, shape: .up, scale: .auto(min: 10), color: .systemOrange, color2: nil) { v, _, _ in
                     (Fmt.watts(v(.sysPower)), "CPU " + Fmt.num(v(.cpuPower)) + " · GPU " + Fmt.num(v(.gpuPower)))
                 }.with(axis: Fmt.watts)
             case .battery:
                 guard hasBattery else { return nil }
-                return Row(id: id, series: .batteryW, shape: .signed, scale: .auto(min: 10), color: .systemOrange, color2: nil) { v, _ in
+                return Row(id: id, series: .batteryW, shape: .signed, scale: .auto(min: 10), color: .systemOrange, color2: nil) { v, _, _ in
                     (Fmt.signedWatts(v(.batteryW)), Fmt.pct(v(.batteryPct)))
                 }.with(axis: Fmt.signedWatts)
             case .temp:
-                return Row(id: id, series: .cpuTemp, shape: .up, scale: .smart(minSpan: 6, otherwise: .fixed(100)), color: .systemOrange, color2: nil) { v, _ in
+                return Row(id: id, series: .cpuTemp, shape: .up, scale: .smart(minSpan: 6, otherwise: .fixed(100)), color: .systemOrange, color2: nil) { v, _, _ in
                     (Fmt.temp(v(.cpuTemp)), "GPU " + Fmt.temp(v(.gpuTemp)))
                 }.with(axis: Fmt.temp, limit: { t, _ in t.temp })
             case .fans:
                 guard fanCount > 0 else { return nil }
-                return Row(id: id, series: .fan0, shape: .up, scale: .fanMax, color: .systemGray, color2: nil) { v, _ in
+                return Row(id: id, series: .fan0, shape: .up, scale: .fanMax, color: .systemGray, color2: nil) { v, _, _ in
                     let a = v(.fan0), b = v(.fan1)
                     let fmt: (Float) -> String = { $0.isFinite ? "\(Int($0.rounded()))" : Fmt.dash }
                     return ((fanCount > 1 ? fmt(a) + " / " + fmt(b) : fmt(a)) + " rpm", nil)
                 }.with(axis: rpm)
             case .disk:
                 return Row(id: id, series: .diskRead, shape: .mirrored(.diskWrite), scale: .auto(min: 10),
-                           color: .systemBlue, color2: .systemPink) { v, _ in
+                           color: .systemBlue, color2: .systemPink) { v, _, _ in
                     ("R " + Fmt.num(v(.diskRead)) + " · W " + Fmt.num(v(.diskWrite)) + " MB/s", nil)
                 }.with(axis: { $0 >= 999.5 ? Fmt.num($0 / 1000) + " GB/s" : Fmt.num($0) + " MB/s" })
             case .diskOps:
                 // Operations per second: many small reads or writes slow the Mac down while the
                 // MB/s stay low. Idle is usually well under 1000.
                 return Row(id: id, series: .diskReadOps, shape: .mirrored(.diskWriteOps), scale: .auto(min: 1000),
-                           color: .systemBlue, color2: .systemPink) { v, _ in
+                           color: .systemBlue, color2: .systemPink) { v, _, _ in
                     ("R " + Fmt.ops(v(.diskReadOps)) + " · W " + Fmt.ops(v(.diskWriteOps)) + " ops/s", nil)
                 }.with(axis: { Fmt.ops($0) + " ops/s" })
             case .network:
                 // Received on top, sent below, over Ethernet and Wi-Fi. Idle is a few KB/s, so
                 // the scale starts at 100 KB/s.
                 return Row(id: id, series: .netIn, shape: .mirrored(.netOut), scale: .auto(min: 0.1),
-                           color: .systemBlue, color2: .systemPink) { v, _ in
+                           color: .systemBlue, color2: .systemPink) { v, _, _ in
                     ("↓ " + Fmt.netShort(v(.netIn)) + " · ↑ " + Fmt.netShort(v(.netOut)) + "/s", nil)
                 }.with(axis: Fmt.netRate)
             case .batteryLevel:
                 // The charge over time, 0–100%, with the charge/discharge watts beside it.
                 guard hasBattery else { return nil }
-                return Row(id: id, series: .batteryPct, shape: .up, scale: .fixed(100), color: .systemGreen, color2: nil) { v, _ in
+                return Row(id: id, series: .batteryPct, shape: .up, scale: .fixed(100), color: .systemGreen, color2: nil) { v, _, _ in
                     (Fmt.pct(v(.batteryPct)), Fmt.signedWatts(v(.batteryW)))
                 }.with(axis: Fmt.pct)
             case .batteryTime:
                 // Battery level, with each bar colored by what the battery did then: draining
                 // (orange, as on the Battery chart), charging (green), or neither (grey: full, or
-                // charging on hold). Now, macOS's estimate of the time to empty or to full.
+                // charging on hold). The time: now, macOS's estimate when it has one; otherwise,
+                // and on past bars, the app's own (BatteryEstimate), from the watts over 2 minutes.
                 guard hasBattery else { return nil }
-                return Row(id: id, series: .batteryPct, shape: .up, scale: .fixed(100), color: .systemGreen, color2: nil) { v, live in
-                    // The time first: where the label row is short, the watts go (the color shows them).
+                return Row(id: id, series: .batteryPct, shape: .up, scale: .fixed(100), color: .systemGreen, color2: nil) { v, live, c in
+                    let ours = BatteryEstimate.text(pct: v(.batteryPct), batteryW: v(.batteryW), chargeW: c.steady(.batteryW),
+                                                    systemW: c.steady(.sysPower), capacityWh: c.latest?.batteryWh ?? .nan)
+                    let time = if let live { Fmt.batteryTime(live, estimate: ours) } else { ours }
+                    // The time first: where the label row is short, the watts go (the color shows them),
+                    // and then the words after the time.
                     let watts = Fmt.signedWatts(v(.batteryW))
-                    return (Fmt.pct(v(.batteryPct)), live.flatMap(Fmt.batteryTime).map { $0 + " · " + watts } ?? watts)
+                    return (Fmt.pct(v(.batteryPct)), time.map { $0 + " · " + watts } ?? watts)
                 }.with(axis: Fmt.pct)
                  .with(barColors: BarColors(series: .batteryW, colors: [.systemOrange, .systemGreen, .systemGray]) { w in
-                     w < -batteryIdle ? 0 : w > batteryIdle ? 1 : 2
+                     w < -BatteryEstimate.idleW ? 0 : w > BatteryEstimate.idleW ? 1 : 2
                  })
+                 .with(shorten: BatteryEstimate.short)
             case .tempFans:
                 // The temperature as on Temp, with the fans' speed as a line over it, from 0 to
                 // their top speed. On a Mac without fans it is the Temp chart.
                 let temp = Row(id: id, series: .cpuTemp, shape: .up, scale: .smart(minSpan: 6, otherwise: .fixed(100)),
-                               color: .systemOrange, color2: nil) { v, _ in
+                               color: .systemOrange, color2: nil) { v, _, _ in
                     let gpu = "GPU " + Fmt.temp(v(.gpuTemp))
                     return (Fmt.temp(v(.cpuTemp)), fanCount > 0 ? gpu + " · " + fanText(v(.fan0), fanCount > 1 ? v(.fan1) : nil) : gpu)
                 }.with(axis: Fmt.temp, limit: { t, _ in t.temp })

@@ -21,6 +21,9 @@ struct Sample {
     /// charging; 0 on power and not charging (full, or charging on hold); −1 while macOS is still
     /// working it out (a minute or so after plugging in or out). Not kept in history.
     var batteryMinutes: Float = .nan
+    /// What the battery holds when full, in Wh (`Battery.capacityWh`), for the app's own estimate
+    /// (`BatteryEstimate`). Not kept in history: it changes over months.
+    var batteryWh: Float = .nan
     var onAC: Bool = true
     var cpuTemp: Float = .nan      // °C
     var gpuTemp: Float = .nan
@@ -74,6 +77,7 @@ extension Sample {
         if ramTotalGB.isFinite { v["ram_total_gb"] = ramTotalGB }
         if fanMax.isFinite { v["fan_max_rpm"] = fanMax }
         if batteryMinutes.isFinite { v["battery_min"] = batteryMinutes }
+        if batteryWh.isFinite { v["battery_wh"] = batteryWh }
         v["mem_pressure"] = Float(memPressure)
         v["fan_count"] = Float(fanCount)
         v["on_ac"] = onAC ? 1 : 0
@@ -87,6 +91,7 @@ extension Sample {
         ramTotalGB = v["ram_total_gb"] ?? .nan
         fanMax = v["fan_max_rpm"] ?? .nan
         batteryMinutes = v["battery_min"] ?? .nan
+        batteryWh = v["battery_wh"] ?? .nan
         memPressure = Int(v["mem_pressure"] ?? 0)
         fanCount = Int(v["fan_count"] ?? 0)
         onAC = (v["on_ac"] ?? 1) != 0
@@ -318,15 +323,22 @@ enum Fmt {
         let a = abs(v)
         return sign + (a < 9.95 ? String(format: "%.1fW", a) : String(format: "%.0fW", a))
     }
-    /// macOS's battery estimate (`Sample.batteryMinutes`) in words: "2h 05m left", "48m to full",
-    /// "full", "not charging", "calculating"; nil when there is none.
-    static func batteryTime(_ s: Sample) -> String? {
+    /// The battery's time now, in words: macOS's estimate (`Sample.batteryMinutes`) when it has
+    /// one ("3h 05m left", "48m to full", "full"); otherwise the app's own `estimate` (charging on
+    /// hold, the minute macOS is still working it out, another Mac that doesn't send macOS's);
+    /// otherwise "calculating" or "not charging"; nil when there is nothing to say.
+    static func batteryTime(_ s: Sample, estimate: String? = nil) -> String? {
         let m = s.batteryMinutes
-        guard m.isFinite else { return nil }
+        if m > 0 { return duration(m) + (s.onAC ? " to full" : " left") }
+        if m == 0, s.onAC, s.batteryPct >= 99.5 { return "full" }
+        if let estimate { return estimate }
         if m < 0 { return "calculating" }
-        if m == 0 { return s.onAC ? (s.batteryPct >= 99.5 ? "full" : "not charging") : nil }
-        let t = Int(m.rounded())
-        return (t < 60 ? "\(t)m" : String(format: "%dh %02dm", t / 60, t % 60)) + (s.onAC ? " to full" : " left")
+        return m == 0 && s.onAC ? "not charging" : nil
+    }
+    /// "45m", "7h 05m".
+    static func duration(_ minutes: Float) -> String {
+        let t = Int(minutes.rounded())
+        return t < 60 ? "\(t)m" : String(format: "%dh %02dm", t / 60, t % 60)
     }
     static func gb(_ v: Float) -> String {
         guard v.isFinite else { return dash }
@@ -390,5 +402,59 @@ enum Fmt {
         if b < 50_000 { return "0" }
         if b >= 1e9 { return String(format: "%.1fG/s", b / 1e9) }
         return b < 9.95e6 ? String(format: "%.1fM/s", b / 1e6) : String(format: "%.0fM/s", b / 1e6)
+    }
+}
+
+/// The app's own battery time, from what history keeps for every bar (the level, the battery's
+/// watts, the Mac's watts) and the battery's capacity, so it works on past bars too, and while
+/// charging is on hold, when macOS has no estimate. It takes the watts as they are, so it doesn't
+/// know that charging slows near full: there "to full" comes out early. Shown with a "~", to tell
+/// it from macOS's.
+enum BatteryEstimate {
+    /// Battery watts within this either way: neither charging nor draining (full, or on hold).
+    static let idleW: Float = 0.5
+
+    enum Kind: Equatable { case left, toFull, ifUnplugged, full }
+
+    /// Minutes to empty (draining), to full (charging), or to empty if unplugged now (on hold);
+    /// `.full` with 0. Nil without the level, the watts, or (but for full) the capacity.
+    /// - batteryW: the battery's watts at that moment (a bar's, or now): which way it goes.
+    /// - chargeW: the battery's watts over the last minutes: how fast it charges.
+    /// - systemW: the Mac's watts over the last minutes: what the battery gives while draining
+    ///   (the two match within a few percent) or would give if unplugged. Unlike the battery's,
+    ///   they don't flip when you plug in or out, so the average isn't thrown off by the time before.
+    static func minutes(pct: Float, batteryW: Float, chargeW: Float, systemW: Float, capacityWh: Float) -> (minutes: Float, kind: Kind)? {
+        guard pct.isFinite, batteryW.isFinite else { return nil }
+        if batteryW >= -idleW, pct >= 99.5 { return (0, .full) }
+        guard capacityWh > 0 else { return nil }
+        let wh = capacityWh * min(max(pct, 0), 100) / 100
+        if batteryW > idleW { return ((capacityWh - wh) / (chargeW > idleW ? chargeW : batteryW) * 60, .toFull) }
+        if batteryW < -idleW { return (wh / (systemW > idleW ? systemW : -batteryW) * 60, .left) }
+        guard systemW > idleW else { return nil }
+        return (wh / systemW * 60, .ifUnplugged)
+    }
+
+    /// "~2h 10m left", "~45m to full", "~7h 30m if unplugged", "~11h if unplugged", "full". It
+    /// goes in 5-minute steps over an hour and in hours from 10, so it doesn't tick with every
+    /// reading.
+    static func text(pct: Float, batteryW: Float, chargeW: Float, systemW: Float, capacityWh: Float) -> String? {
+        guard let e = minutes(pct: pct, batteryW: batteryW, chargeW: chargeW, systemW: systemW, capacityWh: capacityWh)
+        else { return nil }
+        let m = e.minutes, t: String
+        if m >= 9.5 * 60 { t = "~\(Int((m / 60).rounded()))h" }
+        else { t = "~" + Fmt.duration(m < 60 ? m : (m / 5).rounded() * 5) }
+        switch e.kind {
+        case .left: return t + " left"
+        case .toFull: return t + " to full"
+        case .ifUnplugged: return t + " if unplugged"
+        case .full: return "full"
+        }
+    }
+
+    /// The time alone, for where the words after it don't fit: "~7h 30m if unplugged" → "~7h 30m",
+    /// "3h 05m left" → "3h 05m". Nil for anything else.
+    static func short(_ text: String) -> String? {
+        for tail in [" if unplugged", " to full", " left"] where text.hasSuffix(tail) { return String(text.dropLast(tail.count)) }
+        return nil
     }
 }
