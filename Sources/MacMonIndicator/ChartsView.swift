@@ -4,6 +4,7 @@ import AppKit
 enum ChartID: String, CaseIterable {
     // New charts go at the end: Settings shows them once to people who already chose theirs.
     case cpu, gpu, ram, power, battery, temp, fans, disk, diskOps, network, batteryLevel
+    case batteryTime, tempFans
 
     var title: String {
         switch self {
@@ -18,6 +19,8 @@ enum ChartID: String, CaseIterable {
         case .diskOps: return "Disk ops"
         case .network: return "Network"
         case .batteryLevel: return "Battery level"
+        case .batteryTime: return "Battery & time"
+        case .tempFans: return "Temp & fans"
         }
     }
 }
@@ -72,6 +75,10 @@ final class ChartsView: NSView {
         private(set) var axisLabel: ((Float) -> String)?
         /// Warning limit drawn as a dashed line when it falls inside the visible range.
         private(set) var limit: ((Thresholds, Sample?) -> Float?)?
+        /// A second value drawn as a line over the bars, on its own scale.
+        private(set) var line: Line?
+        /// Colors each bar by another value in the same bucket.
+        private(set) var barColors: BarColors?
 
         var title: String { id.title }
 
@@ -87,6 +94,26 @@ final class ChartsView: NSView {
             r.limit = limit
             return r
         }
+        func with(line: Line) -> Row { var r = self; r.line = line; return r }
+        func with(barColors: BarColors) -> Row { var r = self; r.barColors = barColors; return r }
+    }
+
+    /// A line over an upward chart's bars (Temp & fans: the fans' speed over the temperature), on
+    /// its own scale, labelled in its color at the top right. With several series it follows the
+    /// highest one in each bucket.
+    struct Line {
+        let series: [Series]
+        let scale: Scale
+        let color: NSColor
+        let axisLabel: (Float) -> String
+    }
+
+    /// Bar colors by another series in the same bucket (Battery & time: draining, charging, or
+    /// neither, by the battery's watts). `pick` gives the index into `colors`.
+    struct BarColors {
+        let series: Series
+        let colors: [NSColor]
+        let pick: (Float) -> Int
     }
 
     private static let inset = Dashboard.inset, colGap: CGFloat = 10
@@ -169,6 +196,7 @@ final class ChartsView: NSView {
     private var hoverValuesTimer: Timer?
     private let overlay = Overlay()
     private var avgBuf: [Float] = [], maxBuf: [Float] = [], avgBuf2: [Float] = [], maxBuf2: [Float] = []
+    private var lineBuf: [Float] = [], lineBuf2: [Float] = [], colorBuf: [Float] = [], spareBuf: [Float] = []
     private var fitScale = false // Settings.zoomCharts, read once per draw
     private let titleFont = NSFont.systemFont(ofSize: 10, weight: .medium)
     private let axisAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 8, weight: .regular),
@@ -442,20 +470,24 @@ final class ChartsView: NSView {
             (row.title as NSString).draw(at: NSPoint(x: c.origin.x, y: c.origin.y - 1),
                                          withAttributes: [.font: titleFont, .foregroundColor: NSColor.secondaryLabelColor])
 
-            history.window(tier: vp.tier, series: row.series, now: now, avg: &avgBuf, max: &maxBuf)
-            if case .mirrored(let down) = row.shape {
-                history.window(tier: vp.tier, series: down, now: now, avg: &avgBuf2, max: &maxBuf2)
+            /// One series' averages and peaks for the buckets on screen.
+            func load(_ s: Series, _ avg: inout [Float], _ mx: inout [Float]) {
+                history.window(tier: vp.tier, series: s, now: now, avg: &avg, max: &mx)
+                // Nothing after the copy, not even a short hole filled from the bucket before it.
+                for i in unsynced..<cap { avg[i] = .nan; mx[i] = .nan }
+                // Zoomed in: only the buckets on screen, so the scales fit what shows.
+                if !wholeWindow { avg = Array(avg[vp.first...vp.last]); mx = Array(mx[vp.first...vp.last]) }
             }
-            // Nothing after the copy, not even a short hole filled from the bucket before it.
-            for i in unsynced..<cap {
-                avgBuf[i] = .nan; maxBuf[i] = .nan
-                if case .mirrored = row.shape { avgBuf2[i] = .nan; maxBuf2[i] = .nan }
-            }
-            // Zoomed in: only the buckets on screen, so the scales fit what shows.
-            if !wholeWindow {
-                avgBuf = Array(avgBuf[vp.first...vp.last]); maxBuf = Array(maxBuf[vp.first...vp.last])
-                if case .mirrored = row.shape {
-                    avgBuf2 = Array(avgBuf2[vp.first...vp.last]); maxBuf2 = Array(maxBuf2[vp.first...vp.last])
+            load(row.series, &avgBuf, &maxBuf)
+            if case .mirrored(let down) = row.shape { load(down, &avgBuf2, &maxBuf2) }
+            if let bc = row.barColors { load(bc.series, &colorBuf, &spareBuf) }
+            if let line = row.line {
+                for (k, s) in line.series.enumerated() {
+                    if k == 0 { load(s, &lineBuf, &spareBuf); continue }
+                    load(s, &lineBuf2, &spareBuf)
+                    for i in lineBuf.indices where lineBuf2[i].isFinite {
+                        lineBuf[i] = lineBuf[i].isFinite ? max(lineBuf[i], lineBuf2[i]) : lineBuf2[i]
+                    }
                 }
             }
             var r = range(row)
@@ -471,8 +503,19 @@ final class ChartsView: NSView {
             func bars(backing: Bool) {
                 switch row.shape {
                 case .up:
-                    drawBars(ctx, rect, x0, bw, avgBuf, maxBuf, r.lo, r.hi, row.color, from: .bottom,
-                             warn: warnRange(row, limit: limit), backing: backing)
+                    guard let bc = row.barColors, !backing else {
+                        drawBars(ctx, rect, x0, bw, avgBuf, maxBuf, r.lo, r.hi, row.color, from: .bottom,
+                                 warn: warnRange(row, limit: limit), backing: backing)
+                        return
+                    }
+                    // One pass per color, with the other buckets left out.
+                    let picks = colorBuf.map(bc.pick)
+                    for (k, color) in bc.colors.enumerated() where picks.contains(k) {
+                        let avg = avgBuf.indices.map { picks[$0] == k ? avgBuf[$0] : .nan }
+                        let mx = maxBuf.indices.map { picks[$0] == k ? maxBuf[$0] : .nan }
+                        drawBars(ctx, rect, x0, bw, avg, mx, r.lo, r.hi, color, from: .bottom,
+                                 warn: warnRange(row, limit: limit))
+                    }
                 case .signed:
                     drawBars(ctx, rect, x0, bw, avgBuf, maxBuf, 0, r.hi, row.color, from: .center, backing: backing)
                 case .mirrored:
@@ -513,6 +556,13 @@ final class ChartsView: NSView {
                 ctx.setLineDash(phase: 0, lengths: [2, 2])
                 ctx.strokeLineSegments(between: [CGPoint(x: rect.minX, y: y), CGPoint(x: syncX, y: y)])
                 ctx.setLineDash(phase: 0, lengths: [])
+            }
+
+            // The second value's line, over everything else in the chart, and its scale.
+            if let line = row.line {
+                let lr = range(line.scale, lineBuf, lineBuf)
+                drawLine(ctx, rect, x0, bw, lineBuf, lr.lo, lr.hi, line.color)
+                if syncX > rect.minX { drawTopRightLabel(ctx, line.axisLabel(lr.hi), in: rect, color: line.color) }
             }
 
             // Axis labels: smart-scaled charts don't start at zero, so they show what the top and
@@ -596,6 +646,13 @@ final class ChartsView: NSView {
     /// An axis label in the chart's top- or bottom-left corner.
     private func drawAxisLabel(_ ctx: CGContext, _ text: String, in rect: CGRect, atTop: Bool) {
         drawTag(ctx, text, in: axisLabelBox(text, in: rect, atTop: atTop))
+    }
+
+    /// The scale of a chart's line (`Row.line`), in the line's color, in the top-right corner.
+    private func drawTopRightLabel(_ ctx: CGContext, _ text: String, in rect: CGRect, color: NSColor) {
+        let attrs = axisAttrs.merging([.foregroundColor: color]) { $1 }
+        let w = (text as NSString).size(withAttributes: attrs).width
+        drawTag(ctx, text, in: CGRect(x: rect.maxX - w - 6, y: rect.minY + 1.5, width: w + 4, height: axisLabelH), attrs: attrs)
     }
 
     private func axisLabelBox(_ text: String, in rect: CGRect, atTop: Bool) -> CGRect {
@@ -840,23 +897,31 @@ final class ChartsView: NSView {
         updateBand()
     }
 
-    /// The label-row values, laid out right-aligned on the label row.
-    private struct LabelLine { let rect: CGRect; let mainX: CGFloat; let detailX: CGFloat }
+    /// The label-row values, laid out right-aligned on the label row. `detail` is the part of the
+    /// details that fits.
+    private struct LabelLine { let rect: CGRect; let mainX: CGFloat; let detailX: CGFloat; let detail: String? }
 
+    /// Details that would run into the title lose their last " · " parts, as many as it takes (all
+    /// of them in a narrow chart).
     private func labelLine(_ v: Values, _ c: Cell) -> LabelLine? {
         let mainW = v.labelMain.map { ($0 as NSString).size(withAttributes: mainAttrs).width } ?? 0
-        let detailW = v.labelDetail.map { ($0 as NSString).size(withAttributes: detailAttrs).width } ?? 0
-        guard mainW + detailW > 0 else { return nil }
         let mainX = c.chart.maxX - mainW
-        let detailX = (v.labelMain != nil ? mainX - 6 : c.chart.maxX) - detailW
+        let right = v.labelMain != nil ? mainX - 6 : c.chart.maxX
+        let titleEnd = c.origin.x + (c.row.title as NSString).size(withAttributes: [.font: titleFont]).width + 8
+        var parts = v.labelDetail?.components(separatedBy: " · ") ?? []
+        var detail: String? { parts.isEmpty ? nil : parts.joined(separator: " · ") }
+        var detailW: CGFloat { detail.map { ($0 as NSString).size(withAttributes: detailAttrs).width } ?? 0 }
+        while !parts.isEmpty, right - detailW < titleEnd { parts.removeLast() }
+        guard mainW + detailW > 0 else { return nil }
+        let detailX = right - detailW
         return LabelLine(rect: CGRect(x: detailX, y: c.origin.y - 0.5, width: c.chart.maxX - detailX, height: 13),
-                         mainX: mainX, detailX: detailX)
+                         mainX: mainX, detailX: detailX, detail: detail)
     }
 
     /// Main value in the label color (red when over the limit), details dimmer before it.
     private func drawLabel(_ v: Values, _ line: LabelLine) {
         (v.labelMain as NSString?)?.draw(at: NSPoint(x: line.mainX, y: line.rect.minY), withAttributes: v.hot ? hotMainAttrs : mainAttrs)
-        (v.labelDetail as NSString?)?.draw(at: NSPoint(x: line.detailX, y: line.rect.minY), withAttributes: detailAttrs)
+        (line.detail as NSString?)?.draw(at: NSPoint(x: line.detailX, y: line.rect.minY), withAttributes: detailAttrs)
     }
 
     /// The value chip in the chart's bottom-right corner.
@@ -1144,6 +1209,29 @@ final class ChartsView: NSView {
         }
     }
 
+    /// A line through the buckets' averages, at the middle of each bucket, from `lo` at the bottom
+    /// to `hi` at the top (fans off run along the bottom). It breaks at gaps (no data).
+    private func drawLine(_ ctx: CGContext, _ rect: CGRect, _ x0: CGFloat, _ bw: CGFloat, _ values: [Float],
+                          _ lo: Float, _ hi: Float, _ color: NSColor) {
+        guard hi > lo else { return }
+        let path = CGMutablePath(), h = rect.height - 2
+        var drawing = false
+        for (i, v) in values.enumerated() {
+            guard v.isFinite else { drawing = false; continue }
+            let p = CGPoint(x: x0 + (CGFloat(i) + 0.5) * bw, y: rect.maxY - 1 - CGFloat(min(1, max(0, (v - lo) / (hi - lo)))) * h)
+            if drawing { path.addLine(to: p) } else { path.move(to: p); path.addLine(to: CGPoint(x: p.x + 0.01, y: p.y)) }
+            drawing = true
+        }
+        ctx.saveGState()
+        ctx.addPath(path)
+        ctx.setStrokeColor(color.withAlphaComponent(0.95).cgColor)
+        ctx.setLineWidth(1.25)
+        ctx.setLineJoin(.round)
+        ctx.setLineCap(.round)
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
     /// A top-to-bottom gradient over a chart showing `lo...hi`, colored by the value at each height:
     /// `color` below `fadeStart`, red from `limit` up, blended in between. The blend is mixed in
     /// OKLab, so it changes evenly (purple → rose → red) instead of passing through a brighter
@@ -1173,6 +1261,18 @@ final class ChartsView: NSView {
 }
 
 extension ChartsView {
+    /// Battery watts this close to 0 count as neither charging nor draining (full, or on hold).
+    private static let batteryIdle: Float = 0.5
+
+    private static func rpm(_ v: Float) -> String { v.isFinite ? "\(Int(v.rounded())) rpm" : Fmt.dash }
+
+    /// "2400 rpm", "2400 / 2450 rpm" with two fans, or "fan off" / "fans off".
+    private static func fanText(_ a: Float, _ b: Float?) -> String {
+        let all = [a] + (b.map { [$0] } ?? [])
+        if all.allSatisfy({ $0.isFinite && $0 < 1 }) { return all.count > 1 ? "fans off" : "fan off" }
+        return all.map { $0.isFinite ? "\(Int($0.rounded()))" : Fmt.dash }.joined(separator: " / ") + " rpm"
+    }
+
     /// Rows for the chosen charts, in order. Battery and fans are skipped on Macs that don't have them.
     static func rows(for ids: [ChartID], hasBattery: Bool, fanCount: Int) -> [Row] {
         ids.compactMap { id -> Row? in
@@ -1212,7 +1312,7 @@ extension ChartsView {
                     let a = v(.fan0), b = v(.fan1)
                     let fmt: (Float) -> String = { $0.isFinite ? "\(Int($0.rounded()))" : Fmt.dash }
                     return ((fanCount > 1 ? fmt(a) + " / " + fmt(b) : fmt(a)) + " rpm", nil)
-                }.with(axis: { $0.isFinite ? "\(Int($0.rounded())) rpm" : Fmt.dash })
+                }.with(axis: rpm)
             case .disk:
                 return Row(id: id, series: .diskRead, shape: .mirrored(.diskWrite), scale: .auto(min: 10),
                            color: .systemBlue, color2: .systemPink) { v, _ in
@@ -1238,6 +1338,30 @@ extension ChartsView {
                 return Row(id: id, series: .batteryPct, shape: .up, scale: .fixed(100), color: .systemGreen, color2: nil) { v, _ in
                     (Fmt.pct(v(.batteryPct)), Fmt.signedWatts(v(.batteryW)))
                 }.with(axis: Fmt.pct)
+            case .batteryTime:
+                // Battery level, with each bar colored by what the battery did then: draining
+                // (orange, as on the Battery chart), charging (green), or neither (grey: full, or
+                // charging on hold). Now, macOS's estimate of the time to empty or to full.
+                guard hasBattery else { return nil }
+                return Row(id: id, series: .batteryPct, shape: .up, scale: .fixed(100), color: .systemGreen, color2: nil) { v, live in
+                    // The time first: where the label row is short, the watts go (the color shows them).
+                    let watts = Fmt.signedWatts(v(.batteryW))
+                    return (Fmt.pct(v(.batteryPct)), live.flatMap(Fmt.batteryTime).map { $0 + " · " + watts } ?? watts)
+                }.with(axis: Fmt.pct)
+                 .with(barColors: BarColors(series: .batteryW, colors: [.systemOrange, .systemGreen, .systemGray]) { w in
+                     w < -batteryIdle ? 0 : w > batteryIdle ? 1 : 2
+                 })
+            case .tempFans:
+                // The temperature as on Temp, with the fans' speed as a line over it, from 0 to
+                // their top speed. On a Mac without fans it is the Temp chart.
+                let temp = Row(id: id, series: .cpuTemp, shape: .up, scale: .smart(minSpan: 6, otherwise: .fixed(100)),
+                               color: .systemOrange, color2: nil) { v, _ in
+                    let gpu = "GPU " + Fmt.temp(v(.gpuTemp))
+                    return (Fmt.temp(v(.cpuTemp)), fanCount > 0 ? gpu + " · " + fanText(v(.fan0), fanCount > 1 ? v(.fan1) : nil) : gpu)
+                }.with(axis: Fmt.temp, limit: { t, _ in t.temp })
+                guard fanCount > 0 else { return temp }
+                return temp.with(line: Line(series: fanCount > 1 ? [.fan0, .fan1] : [.fan0], scale: .fanMax,
+                                            color: .systemBlue, axisLabel: rpm))
             }
         }
     }

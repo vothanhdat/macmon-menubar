@@ -1,5 +1,6 @@
 import Foundation
 import IOKit
+import IOKit.ps
 
 /// Sensors macmon does not report: total disk throughput and operations, and battery power.
 /// Uses public IOKit registry properties only; no root needed.
@@ -48,8 +49,9 @@ final class SystemSensors {
         return (rate(r, last.read) / 1e6, rate(w, last.write) / 1e6, rate(ro, last.readOps), rate(wo, last.writeOps))
     }
 
-    /// Battery power (W, + charging / − discharging), level (%), and whether external power is connected.
-    func readBattery() -> (watts: Float, pct: Float, onAC: Bool)? {
+    /// Battery power (W, + charging / − discharging), level (%), whether external power is connected,
+    /// and macOS's time estimate (see `Sample.batteryMinutes`).
+    func readBattery() -> (watts: Float, pct: Float, onAC: Bool, minutes: Float)? {
         guard battery != 0 else { return nil }
         func num(_ key: String) -> NSNumber? {
             IORegistryEntryCreateCFProperty(battery, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber
@@ -59,6 +61,24 @@ final class SystemSensors {
         let mA = (num("InstantAmperage") ?? num("Amperage"))?.int64Value ?? 0
         let pct = num("CurrentCapacity")?.floatValue ?? .nan
         let ac = num("ExternalConnected")?.boolValue ?? true
-        return (Float(mV * Double(mA) / 1e6), pct, ac)
+        return (Float(mV * Double(mA) / 1e6), pct, ac, Self.batteryMinutes())
+    }
+
+    /// The estimate macOS's battery menu and `pmset -g batt` show, from the power sources API:
+    /// minutes to empty on battery, to full while charging, 0 on power and not charging, −1 while
+    /// macOS works it out. NaN without an internal battery.
+    static func batteryMinutes() -> Float {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return .nan }
+        for ps in list {
+            guard let d = IOPSGetPowerSourceDescription(info, ps)?.takeUnretainedValue() as? [String: Any],
+                  d[kIOPSTypeKey] as? String == kIOPSInternalBatteryType else { continue }
+            let onAC = d[kIOPSPowerSourceStateKey] as? String == kIOPSACPowerValue
+            let charging = d[kIOPSIsChargingKey] as? Bool ?? false
+            if onAC && !charging { return 0 }
+            let m = (d[onAC ? kIOPSTimeToFullChargeKey : kIOPSTimeToEmptyKey] as? NSNumber)?.floatValue ?? -1
+            return m > 0 ? m : -1
+        }
+        return .nan
     }
 }

@@ -100,10 +100,18 @@ enum SnapshotMode {
             d.sysPower = 6 + 40 * busy
             d.cpuPower = 0.5 + 20 * busy
             d.gpuPower = 0.2 + 8 * wave(t, 2000) * wave(t, 700)
-            d.batteryW = -(d.sysPower)
-            // Down over a working day, charged back up overnight.
+            // Down over a working day, charged back up in the evening (fast at first), then full overnight.
             let day = (t.truncatingRemainder(dividingBy: 86400)) / 86400
-            d.batteryPct = Float(day < 0.7 ? 100 - 75 * day / 0.7 : 25 + 75 * (day - 0.7) / 0.3)
+            if day < 0.7 {
+                d.batteryPct = Float(100 - 75 * day / 0.7)
+                d.batteryW = -(d.sysPower)
+            } else if day < 0.9 {
+                d.batteryPct = Float(25 + 75 * (day - 0.7) / 0.2)
+                d.batteryW = Float(60 - 50 * (day - 0.7) / 0.2)
+            } else {
+                d.batteryPct = 100
+                d.batteryW = 0
+            }
             d.cpuTemp = 40 + 45 * busy
             d.gpuTemp = 38 + 30 * wave(t, 2000)
             d.fan0 = busy > 0.55 ? 1800 + 3000 * (busy - 0.55) : 0
@@ -518,6 +526,7 @@ enum SnapshotMode {
         var s = Sample()
         s.cpu = 9; s.ecpu = 14; s.pcpu = 6; s.gpu = 5; s.ramUsedGB = 15.1; s.ramTotalGB = 24; s.swapUsedGB = 0
         s.sysPower = 9.1; s.cpuPower = 0.9; s.gpuPower = 0.2; s.batteryW = -7.9; s.batteryPct = 43
+        s.batteryMinutes = 185; s.onAC = false
         s.cpuTemp = 42; s.gpuTemp = 41; s.fan0 = 0; s.fan1 = 0; s.fanMax = 5777; s.fanCount = 2
         s.diskRead = 0.1; s.diskWrite = 0.3; s.diskReadOps = 2; s.diskWriteOps = 96
         s.netIn = 0.014; s.netOut = 0.006

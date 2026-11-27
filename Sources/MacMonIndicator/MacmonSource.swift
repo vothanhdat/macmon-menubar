@@ -210,6 +210,7 @@ private final class LineReader {
             s.batteryW = b.watts
             s.batteryPct = b.pct
             s.onAC = b.onAC
+            s.batteryMinutes = b.minutes
         }
         return s
     }

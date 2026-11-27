@@ -36,6 +36,10 @@ _Screenshots use demo history and demo process names._
 - **Battery** charge/discharge watts and level, **disk** read/write throughput and **disk operations** per
   second. Many small reads or writes (a big `git status`, an indexer, a package install) can slow
   the whole Mac while the MB/s stay low; the **Disk ops** chart shows them.
+- **Two-in-one charts**: **Battery & time** is the battery level with each bar colored by what the
+  battery did then (draining, charging, or neither), and macOS's estimate of the time to empty or
+  to full. **Temp & fans** is the temperature with the fans' speed as a line over it, so you see the
+  fans answer the heat.
 - **Network** received and sent per second, over Ethernet and Wi-Fi, as a chart and as a menu bar
   value.
 - **Process History** (in the menu): every 5 minutes, in the background, the app adds up what each
@@ -264,7 +268,7 @@ How it stays small:
 
 ```
 macmon pipe -i <ms> ──JSON lines──▶ MacMonIndicator.app
-                                     ├─ + disk throughput and operations, battery watts (IOKit, no root)
+                                     ├─ + disk throughput and operations, battery watts and time left (IOKit, no root)
                                      ├─ status item (two-line grid)
                                      ├─ history: 6 round-robin tiers in history.bin
                                      │    1m @1s · 5m @5s · 1h @10s · 24h @4min · 7d @30min · 30d @2h  (avg + max)
@@ -381,6 +385,16 @@ sudo rm -f /Library/LaunchDaemons/local.MacMonIndicator.helper.plist /Library/Pr
 - **Temperatures** are macmon's CPU/GPU averages. **Power** "System" is the whole machine.
 - **Battery** is + when charging and − when discharging. **Battery level** charts the charge
   over time (0–100%), with the watts beside it.
+- **Battery & time** charts the same level. Its bars are orange while the battery drained, green
+  while it charged, and grey when it did neither (full, or charging on hold, as Optimized Battery
+  Charging does at 80%). Beside it is the time macOS's battery menu and `pmset -g batt` show:
+  "3h 05m left", "48m to full", "not charging", "full", or "calculating" for a minute or so after
+  you plug in or out. The estimate is only for now; hovering an earlier moment shows the level and
+  the watts then. Where the label row is too short, the watts give way to the time.
+- **Temp & fans** is the Temp chart with the fans' speed as a blue line, from 0 to their top speed
+  (labelled at the top right); with two fans it follows the faster one. Fans that are off run
+  along the bottom. On a Mac without fans it is the Temp chart. The terminal view shows these two
+  charts' bars, without the colors by battery state and without the fan line.
 - **Disk** totals include every block device (internal and external). **Disk ops** counts the
   read and write operations the drives carry out; idle is usually well under 1000 per second. The
   process list can't show operations per process: macOS only reports bytes per process.
@@ -389,12 +403,12 @@ sudo rm -f /Library/LaunchDaemons/local.MacMonIndicator.helper.plist /Library/Pr
 - **Network** counts Ethernet and Wi-Fi, received on top and sent below. Loopback and tunnels are
   left out, so VPN traffic is counted once, on the interface that carries it. The numbers come
   from macmon 0.12 or later (the bundled one is); with an older macmon the chart stays empty.
-- **Chart scales**: CPU, GPU and Battery level use 0–100%, Temp 0–100°, RAM 0 to total, and Fans 0 to the fans'
-  top speed. Power, Battery, Disk, Disk ops and Network go from 0 to a round number above the highest
+- **Chart scales**: CPU, GPU, Battery level and Battery & time use 0–100%, Temp and Temp & fans 0–100°, RAM 0 to
+  total, and Fans and the fan line 0 to the fans' top speed. Power, Battery, Disk, Disk ops and Network go from 0 to a round number above the highest
   value in view (Disk ops at least 1000, Network at least 100 KB/s); the disk and network charts
   use one scale for their top and bottom halves, so equal heights mean equal amounts. Small labels in the chart's corners show the scale
-  of Power, Battery, Disk, Disk ops, Network and Fans. Turn on **Settings → Zoom Temp and RAM**
-  to scale those two to the range their data covers; their labels then show the highest and lowest
+  of Power, Battery, Disk, Disk ops, Network, Fans and the fan line. Turn on **Settings → Zoom Temp and RAM**
+  to scale those (Temp & fans too) to the range their data covers; their labels then show the highest and lowest
   values in view. A dashed red line marks your warning limit whenever it falls inside the visible
   range.
 - **Warning colors** in the charts follow the value, not the bar's height, so they mean the same on

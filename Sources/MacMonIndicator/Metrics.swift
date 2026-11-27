@@ -17,6 +17,10 @@ struct Sample {
     var sysPower: Float = .nan     // whole machine
     var batteryW: Float = .nan     // + charging, − discharging
     var batteryPct: Float = .nan
+    /// macOS's estimate, as its battery menu shows it: minutes to empty on battery, to full while
+    /// charging; 0 on power and not charging (full, or charging on hold); −1 while macOS is still
+    /// working it out (a minute or so after plugging in or out). Not kept in history.
+    var batteryMinutes: Float = .nan
     var onAC: Bool = true
     var cpuTemp: Float = .nan      // °C
     var gpuTemp: Float = .nan
@@ -69,6 +73,7 @@ extension Sample {
         for s in Series.allCases where value(s).isFinite { v[s.csvName] = value(s) }
         if ramTotalGB.isFinite { v["ram_total_gb"] = ramTotalGB }
         if fanMax.isFinite { v["fan_max_rpm"] = fanMax }
+        if batteryMinutes.isFinite { v["battery_min"] = batteryMinutes }
         v["mem_pressure"] = Float(memPressure)
         v["fan_count"] = Float(fanCount)
         v["on_ac"] = onAC ? 1 : 0
@@ -81,6 +86,7 @@ extension Sample {
         for s in Series.allCases { self[keyPath: s.keyPath] = v[s.csvName] ?? .nan }
         ramTotalGB = v["ram_total_gb"] ?? .nan
         fanMax = v["fan_max_rpm"] ?? .nan
+        batteryMinutes = v["battery_min"] ?? .nan
         memPressure = Int(v["mem_pressure"] ?? 0)
         fanCount = Int(v["fan_count"] ?? 0)
         onAC = (v["on_ac"] ?? 1) != 0
@@ -311,6 +317,16 @@ enum Fmt {
         let sign = v < -0.05 ? "−" : (v > 0.05 ? "+" : "")
         let a = abs(v)
         return sign + (a < 9.95 ? String(format: "%.1fW", a) : String(format: "%.0fW", a))
+    }
+    /// macOS's battery estimate (`Sample.batteryMinutes`) in words: "2h 05m left", "48m to full",
+    /// "full", "not charging", "calculating"; nil when there is none.
+    static func batteryTime(_ s: Sample) -> String? {
+        let m = s.batteryMinutes
+        guard m.isFinite else { return nil }
+        if m < 0 { return "calculating" }
+        if m == 0 { return s.onAC ? (s.batteryPct >= 99.5 ? "full" : "not charging") : nil }
+        let t = Int(m.rounded())
+        return (t < 60 ? "\(t)m" : String(format: "%dh %02dm", t / 60, t % 60)) + (s.onAC ? " to full" : " left")
     }
     static func gb(_ v: Float) -> String {
         guard v.isFinite else { return dash }
