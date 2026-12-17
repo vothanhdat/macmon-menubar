@@ -193,9 +193,11 @@ history, from its last copy; the line under the table says when that copy was ma
 - **On the same network or tailnet it's quicker.** With **Also directly, on the same network or
   over Tailscale** on (it is unless you turn it off), each Mac also offers its copies on the
   network (Bonjour, `_macmon-share._tcp`). Looking at a Mac that's there gets its latest charts
-  and processes, or its process history, straight from it, usually in a second or two; click its
-  name again for newer ones (at most every 10 seconds). A Mac that doesn't answer within 15
-  seconds is asked through iCloud Drive instead. What comes over the network stays in memory;
+  and processes, or its process history, straight from it, usually in a second or two. Its charts
+  then stay live, as this Mac's do: while they're on screen (the menu open, or the window in
+  view), it's asked every second for its new readings, and it reads every second meanwhile, as
+  when someone looks at it. A Mac that doesn't answer within 15 seconds is asked through iCloud
+  Drive instead. What comes over the network stays in memory;
   nothing extra goes to iCloud Drive. Settings lists a Mac as `on this network` or `over Tailscale`.
   - **Tailscale**: Bonjour doesn't cross Tailscale (it's multicast, which Tailscale doesn't
     carry), so each Mac also puts its Tailscale addresses and its port in its copy

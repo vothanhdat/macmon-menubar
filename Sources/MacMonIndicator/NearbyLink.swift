@@ -45,6 +45,10 @@ final class NearbyLink {
         var processes = false
         /// With a copy of process history.
         var processHistory = false
+        /// Watching: with the readings after this time (by the other Mac's clock, as in
+        /// `Info.latestTime`), and the other Mac reads every second for a while. Optional, so an app
+        /// from before reads this request (and answers with its latest reading only).
+        var since: Double? = nil
     }
 
     struct Reply {

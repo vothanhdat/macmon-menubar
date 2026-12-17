@@ -55,6 +55,8 @@ final class Dashboard {
     var onSelectMac: ((String?) -> Void)?
     /// What to say about another Mac's copy: how old it is, or that the latest was asked for.
     var macStatus: ((String) -> String)?
+    /// `shownMac` changed.
+    var onShownMacChanged: (() -> Void)?
     /// The Mac shown, nil for this one, and which of its copies.
     private(set) var shownMac: String?
     private(set) var shownVersion: String?
@@ -81,6 +83,9 @@ final class Dashboard {
 
     func show(_ r: Remote) {
         guard otherMacs.contains(where: { $0.id == r.id }) else { return }
+        let picked = r.id != shownMac
+        // New readings of the Mac shown (see OtherMacs.watching): the same charts, drawn again.
+        let same = !picked && r.hasBattery == shownBattery && r.latest.fanCount == shownFans
         shownMac = r.id
         shownVersion = r.version
         charts.history = r.history
@@ -90,10 +95,17 @@ final class Dashboard {
         shownFans = r.latest.fanCount
         processes.snapshot = r.processes
         processes.note = r.processNote
-        shownChanged()
+        if same {
+            if !hovering { tierBar.timeText = restingTime }
+        } else {
+            shownChanged()
+        }
+        if picked { onShownMacChanged?() }
     }
 
     private func showLocal() {
+        let picked = shownMac != nil
+        defer { if picked { onShownMacChanged?() } }
         shownMac = nil
         shownVersion = nil
         charts.history = localHistory

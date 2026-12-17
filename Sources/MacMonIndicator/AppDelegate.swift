@@ -35,6 +35,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var launchRSS: UInt64 = 0
     /// Your other Macs through iCloud Drive, while Settings has it on (OtherMacs.swift).
     private var otherMacs: OtherMacs?
+    /// Another Mac shows this one's charts live (OtherMacs.onWatched), with the last minute of
+    /// readings it asks for.
+    private var watchedFromAfar = false
+    private var recentSamples: [Sample] = []
     /// A short process scan for what OtherMacs publishes (or sends to a Mac on the local network),
     /// while the menu and window don't scan; and everything waiting for it.
     private var shareScan: ProcessMonitor?
@@ -186,8 +190,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// The dashboard window is open and can be seen (not minimized, covered or on another Space).
     private var windowVisible: Bool { dashboardWindow?.isVisible ?? false }
 
-    /// Someone is looking: the menu is open, the window can be seen, or a terminal is connected.
-    private var watched: Bool { menuOpen || windowVisible || terminalClients > 0 }
+    /// Someone is looking: the menu is open, the window can be seen, a terminal is connected, or
+    /// another Mac shows this one's charts.
+    private var watched: Bool { menuOpen || windowVisible || terminalClients > 0 || watchedFromAfar }
 
     /// 1 s while someone is looking (see `watched`), 10 s while the displays sleep, otherwise the
     /// user's AC/battery choice.
@@ -201,6 +206,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func handle(_ s: Sample) {
         latest = s
         history.add(s)
+        if otherMacs != nil {
+            recentSamples.append(s)
+            if recentSamples.count > 60 { recentSamples.removeFirst(recentSamples.count - 60) }
+        }
         status.update(s)
         if s.onAC != onAC {
             onAC = s.onAC
@@ -278,6 +287,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateOtherMacs() // iCloud Drive may have been turned on since
         otherMacs?.check()
         updateProcessMonitor()
+        updateWatchedMacs()
         applyInterval(after: 0.5)   // 1 s sampling once the menu stays open
     }
 
@@ -285,6 +295,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menuOpen = false
         if MemoryProbe.enabled { MemoryProbe.report("menuDidClose") }
         updateProcessMonitor()
+        updateWatchedMacs()
         applyInterval(after: 10)    // back to the normal interval if it stays closed
         // Free the views after the chosen item's action (if any) has run.
         DispatchQueue.main.async { [weak self] in
@@ -310,6 +321,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.processHistoryCopy(true, quick: false, done)
             }
             om.onChange = { [weak self] in self?.otherMacsChanged() }
+            om.onLive = { [weak self] id in self?.otherMacLive(id) }
+            om.onWatched = { [weak self] on in self?.watchedFromAfarChanged(on) }
             otherMacs = om
             om.start()
             log.notice("sharing with other Macs through iCloud Drive")
@@ -318,6 +331,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !on, let om = otherMacs {
             om.stop(removeMine: true)
             otherMacs = nil
+            recentSamples = []
             otherMacsChanged()
             log.notice("stopped sharing with other Macs")
         }
@@ -346,7 +360,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let finish = { [weak self] (procs: ProcSnapshot?) in
             guard let self else { return }
             done(OtherMacs.Snapshot(history: self.history.fileData(), latest: self.latest,
-                                    hasBattery: self.macmon.hasBattery, processes: procs, processHistory: processHistory))
+                                    hasBattery: self.macmon.hasBattery, processes: procs, processHistory: processHistory,
+                                    recent: self.recentSamples))
         }
         if quick || processMonitor != nil {
             finish(processMonitor != nil ? lastProcesses : nil)
@@ -381,6 +396,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func configureOtherMacs(_ d: Dashboard) {
         d.macStatus = { [weak self] id in self?.otherMacs?.status(id) ?? "" }
+        d.onShownMacChanged = { [weak self] in self?.updateWatchedMacs() }
         d.onSelectMac = { [weak self, weak d] id in
             guard let self, let d, let id else { return }
             self.otherMacs?.lookedAt(id)
@@ -413,6 +429,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         return Dashboard.Remote(id: mac.id, version: version, history: history, latest: Sample(values: i.latest, time: i.published),
                                 hasBattery: i.hasBattery, processes: i.processes, processNote: note)
+    }
+
+    /// The Macs whose charts are on screen, for OtherMacs to keep asking for their new readings:
+    /// the menu's while it is open, the window's while it can be seen.
+    private func updateWatchedMacs() {
+        var ids = Set<String>()
+        if menuOpen, let id = dashboard?.shownMac { ids.insert(id) }
+        if windowVisible, let id = dashboardWindow?.dashboard.shownMac { ids.insert(id) }
+        otherMacs?.watching = ids
+    }
+
+    /// New readings from a Mac on screen.
+    private func otherMacLive(_ id: String) {
+        for d in [dashboard, dashboardWindow?.dashboard].compactMap({ $0 }) where d.shownMac == id { showOtherMac(id, in: d) }
+    }
+
+    /// Another Mac started or stopped showing this one's charts: read (and scan processes) every
+    /// second meanwhile, as while someone looks here.
+    private func watchedFromAfarChanged(_ on: Bool) {
+        guard on != watchedFromAfar else { return }
+        watchedFromAfar = on
+        updateProcessMonitor()
+        applyInterval(after: on ? 0 : 10)
     }
 
     private func otherMacsChanged() {
@@ -575,6 +614,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             w.dashboard.charts.needsDisplay = true
         }
         updateProcessMonitor()
+        updateWatchedMacs()
         applyInterval(after: visible ? 0.5 : 10)
     }
 
@@ -587,6 +627,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             self.dashboardWindow = nil
             self.updateProcessMonitor()
+            self.updateWatchedMacs()
             self.applyInterval(after: 10)
             self.otherMacs?.keepHistories(Set([self.dashboard?.shownMac].compactMap { $0 }))
         }

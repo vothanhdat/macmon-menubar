@@ -69,6 +69,57 @@ import Testing
         #expect(NearbyLink.reply([Data("not json".utf8)], for: NearbyLink.Request()) == nil)
     }
 
+    /// A Mac on screen is asked every second for the readings after the newest it sent. Each goes
+    /// into the copy once; an app from before sends only its latest.
+    @Test func liveReadingsGoIntoTheCopy() throws {
+        let recent = (0..<5).map { i -> Sample in
+            var s = Sample()
+            s.cpu = Float(10 * i)
+            s.time = t0 + Double(i)
+            return s
+        }
+        #expect(NearbyLinkTests.times(OtherMacs.readings(recent, after: t0 + 1)) == [t0 + 2, t0 + 3, t0 + 4])
+        #expect(OtherMacs.readings(recent, after: t0 + 4).isEmpty)
+
+        let dir = TempDir()
+        let copy = try #require(HistoryStore(copy: HistoryStore(directory: dir.url).fileData()))
+        let cap = HistoryStore.tiers[0].capacity // 1 s buckets
+        func cpu(_ t: Double, now: Double) -> Float { copy.value(tier: 0, series: .cpu, index: cap - 1 - Int(now - t), now: now) }
+
+        var answer = info()
+        answer.recent = OtherMacs.readings(recent, after: t0 + 1)
+        var until = OtherMacs.add(answer, to: copy, after: t0 + 1)
+        #expect(until == t0 + 4)
+        #expect([cpu(t0 + 2, now: t0 + 4), cpu(t0 + 3, now: t0 + 4), cpu(t0 + 4, now: t0 + 4)] == [20, 30, 40])
+        #expect(cpu(t0 + 1, now: t0 + 4).isNaN) // already in the copy before: not sent again
+        // The same answer again (no new reading meanwhile) adds nothing: the average stays.
+        until = OtherMacs.add(answer, to: copy, after: until)
+        #expect(until == t0 + 4 && cpu(t0 + 4, now: t0 + 4) == 40)
+
+        // An app from before: its latest reading, at the time of the answer.
+        var old = info()
+        old.published = t0 + 6
+        #expect(OtherMacs.add(old, to: copy, after: until) == t0 + 6)
+        #expect(cpu(t0 + 6, now: t0 + 6) == 42)
+    }
+
+    private static func times(_ r: [ShareFolder.Reading]) -> [Double] { r.map(\.time) }
+
+    /// An app from before asks without `since`, and reads an answer with readings in it.
+    @Test func liveIsReadByAppsFromBefore() throws {
+        let before = try ShareFolder.decoder.decode(NearbyLink.Request.self, from: Data(#"{"format":1,"history":true,"processes":false,"processHistory":false}"#.utf8))
+        #expect(before == NearbyLink.Request(history: true) && before.since == nil)
+        let now = NearbyLink.Request(since: t0)
+        #expect(try ShareFolder.decoder.decode(NearbyLink.Request.self, from: ShareFolder.encoder.encode(now)) == now)
+
+        struct InfoBefore: Decodable { var id: String; var published: Double; var latest: [String: Float] }
+        var i = info()
+        i.latestTime = t0 - 1
+        i.recent = [ShareFolder.Reading(time: t0 - 1, values: i.latest)]
+        let read = try ShareFolder.decoder.decode(InfoBefore.self, from: ShareFolder.encoder.encode(i))
+        #expect(read.id == "mini" && read.latest == i.latest)
+    }
+
     /// The key travels in info.json; a copy from an older app has none, and an older app reads
     /// a newer copy (it ignores the key).
     @Test func networkKeyInTheCopy() throws {

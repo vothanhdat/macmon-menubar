@@ -78,6 +78,17 @@ struct ShareFolder {
         /// the port it listens on and its Tailscale addresses. nil: none.
         var networkPort: Int? = nil
         var networkHosts: [String]? = nil
+        /// When `latest` was read, by this Mac's clock; nil: an app from before.
+        var latestTime: Double? = nil
+        /// Only in an answer to a Mac watching this one (NearbyLink.Request.since): the readings
+        /// after the time it asked for, oldest first. Never in iCloud Drive.
+        var recent: [Reading]? = nil
+    }
+
+    /// One reading (Sample.values) and when it was taken.
+    struct Reading: Codable, Equatable {
+        var time: Double
+        var values: [String: Float]
     }
 
     struct Request: Codable, Equatable {
@@ -306,7 +317,8 @@ struct ShareFolder {
 /// iCloud Drive. A Mac that doesn't answer is asked through iCloud Drive instead. The key for
 /// connecting to a Mac comes with its copy in iCloud Drive (Info.networkKey), so only Macs that
 /// share through iCloud Drive find each other. So do its port and Tailscale addresses, for Macs on
-/// the same tailnet that Bonjour can't find.
+/// the same tailnet that Bonjour can't find. While a Mac found there is on screen (`watching`), it
+/// is asked every second for its new readings, and reads every second itself meanwhile.
 ///
 /// Main thread only; files are read and written on a queue of its own. A change in the folder
 /// (FSEvents) starts a scan, and so does a check every 5 minutes, in case an event is missed.
@@ -320,6 +332,16 @@ final class OtherMacs {
     static let nearbyFresh: TimeInterval = 10
     /// A process history copy from the local network is held this long, for Process History to read.
     static let nearbyKeep: TimeInterval = 60
+    /// A Mac on screen (`watching`) is asked for its new readings this often...
+    static let liveInterval: TimeInterval = 1
+    /// ...and given this long to answer; one that doesn't is left alone for `liveRetry`.
+    static let liveTimeout: TimeInterval = 5
+    static let liveRetry: TimeInterval = 10
+    /// A Mac on screen whose last answer is older than this (the window was hidden) is asked for a
+    /// whole copy instead: it keeps only this much of its readings for Macs watching it.
+    static let liveGap: TimeInterval = 30
+    /// A Mac watched from another one reads every second until this long after its last ask.
+    static let watchedFor: TimeInterval = 5
 
     /// "iCloud Drive/MacMon Indicator", or nil while iCloud Drive is off. MACMON_INDICATOR_SHARE_DIR:
     /// another folder, for testing (two copies of the app with their own MACMON_INDICATOR_HISTORY_DIR
@@ -347,6 +369,8 @@ final class OtherMacs {
         var hasBattery: Bool
         var processes: ProcSnapshot?
         var processHistory: ShareFolder.ProcessCopy = .keep
+        /// The last readings, oldest first, for Macs watching this one (see `serve`).
+        var recent: [Sample] = []
     }
 
     /// The other Macs that shared, by name.
@@ -361,6 +385,14 @@ final class OtherMacs {
     /// the main queue (`.remove`: process history is off; `.keep`: it couldn't be made). Calls
     /// `done` once, on the main queue.
     var makeProcessCopy: ((_ done: @escaping (ShareFolder.ProcessCopy) -> Void) -> Void)?
+    /// The Macs whose charts are on screen. Set by the app; those found on the local network are
+    /// asked for their new readings every second (see `liveTick`).
+    var watching = Set<String>() { didSet { if watching != oldValue { updateLive() } } }
+    /// Main queue: new readings came from a Mac in `watching`; its copy (`history`) has them.
+    var onLive: ((String) -> Void)?
+    /// Main queue: another Mac started (true) or stopped showing this Mac's charts live. Meanwhile
+    /// this Mac should read every second, as for someone looking at it here.
+    var onWatched: ((Bool) -> Void)?
     /// Also over the local network (Settings; see NearbyLink). Set by the app.
     var useNetwork = false {
         didSet {
@@ -405,6 +437,8 @@ final class OtherMacs {
         var info: ShareFolder.Info
         var history: HistoryStore
         var time: Double
+        /// The newest reading in `history`, by that Mac's clock.
+        var until: Double
     }
     private struct NearbyProcess {
         /// When that Mac made it; nil: it has none (process history is off there).
@@ -421,6 +455,14 @@ final class OtherMacs {
     private var processFetches: [String: [(Bool) -> Void]] = [:]
     /// The Macs whose last answer came over Tailscale.
     private var overTailscale = Set<String>()
+    /// Asking the Macs on screen for their new readings (see `watching`); when a Mac that didn't
+    /// answer is asked again.
+    private var liveTimer: Timer?
+    private var liveFetches = Set<String>()
+    private var liveAgain: [String: Double] = [:]
+    /// Another Mac shows this one's charts live (see `onWatched`), until `watchedEnd` runs.
+    private var watchedByOther = false
+    private var watchedEnd: DispatchWorkItem?
 
     // With the ID in the name, two copies of the app testing as two Macs keep theirs apart.
     private static let publishedKey = "otherMacsPublished-\(ThisMac.id)", answeredKey = "otherMacsAnswered-\(ThisMac.id)",
@@ -554,6 +596,7 @@ final class OtherMacs {
         var info = ShareFolder.Info(id: files.me, name: ThisMac.name, model: ThisMac.model, app: TerminalServer.appVersion,
                                     published: now, hasBattery: s.hasBattery, latest: s.latest?.values ?? [:],
                                     processes: lastProcesses?.snap, processesTime: lastProcesses?.time, answered: answered)
+        info.latestTime = s.latest?.time
         info.processHistory = processCopy > 0 ? processCopy : nil
         if let link {
             info.networkKey = Self.networkKey()
@@ -786,6 +829,7 @@ final class OtherMacs {
         nearby[id] = nil
         nearbyProcess[id] = nil
         overTailscale.remove(id)
+        liveAgain[id] = nil
         macs.removeAll { $0.id == id }
         queue.async { [files] in files.remove(id) }
         onChange?()
@@ -858,8 +902,105 @@ final class OtherMacs {
             nearby = [:]
             nearbyProcess = [:]
             overTailscale = []
+            liveAgain = [:]
+            notWatched()
             rebuildMacs()
         }
+        updateLive()
+    }
+
+    // MARK: Live
+
+    /// Runs `liveTick` while Macs are on screen and the local network is on.
+    private func updateLive() {
+        if watching.isEmpty || link == nil {
+            liveTimer?.invalidate()
+            liveTimer = nil
+        } else if liveTimer == nil {
+            let t = Timer(timeInterval: Self.liveInterval, repeats: true) { [weak self] _ in self?.liveTick() }
+            t.tolerance = 0.1
+            RunLoop.main.add(t, forMode: .common) // also while the menu is open
+            liveTimer = t
+        }
+    }
+
+    /// Asks each Mac on screen that can be reached directly for its new readings; one whose copy
+    /// didn't come from there, or came too long ago, for a whole copy.
+    private func liveTick() {
+        let now = Date().timeIntervalSince1970
+        for id in watching where now >= liveAgain[id] ?? 0 && isNearby(id) {
+            if let n = nearby[id], now - n.time < Self.liveGap {
+                fetchLive(id, after: n.until)
+            } else {
+                fetchCharts(id)
+            }
+        }
+    }
+
+    private func fetchLive(_ id: String, after: Double) {
+        let to = endpoints(id)
+        guard !liveFetches.contains(id), !chartFetches.contains(id), !to.isEmpty, let link,
+              let key = networkKey(of: id) else { return }
+        liveFetches.insert(id)
+        link.fetch(endpoints: to, id: id, key: key, request: NearbyLink.Request(since: after), timeout: Self.liveTimeout) { [weak self] reply in
+            guard let self else { return }
+            self.liveFetches.remove(id)
+            guard self.running, self.link === link else { return }
+            let now = Date().timeIntervalSince1970
+            guard let reply, reply.info.id == id else {
+                self.liveAgain[id] = now + Self.liveRetry
+                return
+            }
+            self.noteRoute(id, via: reply.via)
+            // A whole copy may have come meanwhile: the readings go into the copy there is now.
+            guard var n = self.nearby[id] else { return }
+            n.until = Self.add(reply.info, to: n.history, after: n.until)
+            n.info = reply.info
+            n.info.recent = nil
+            n.time = now
+            self.nearby[id] = n
+            self.rebuildMacs()
+            self.onLive?(id)
+        }
+    }
+
+    /// Adds the readings in a live answer that are newer than `after` to a copy of that Mac's
+    /// history; returns the time of the newest reading the copy has now. An app from before sends
+    /// only its latest reading.
+    static func add(_ info: ShareFolder.Info, to history: HistoryStore, after: Double) -> Double {
+        let readings = info.recent ?? [ShareFolder.Reading(time: info.latestTime ?? info.published, values: info.latest)]
+        var until = after
+        for r in readings where r.time > until {
+            history.add(Sample(values: r.values, time: r.time))
+            until = r.time
+        }
+        return until
+    }
+
+    /// The readings to send a Mac watching this one: those after `since`.
+    static func readings(_ recent: [Sample], after since: Double) -> [ShareFolder.Reading] {
+        recent.filter { $0.time > since }.map { ShareFolder.Reading(time: $0.time, values: $0.values) }
+    }
+
+    /// Another Mac asked for this Mac's new readings: read every second until it stops asking.
+    private func watched() {
+        if !watchedByOther {
+            watchedByOther = true
+            log.notice("local network: another Mac shows this Mac's charts")
+            onWatched?(true)
+        }
+        watchedEnd?.cancel()
+        let w = DispatchWorkItem { [weak self] in self?.notWatched() }
+        watchedEnd = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.watchedFor, execute: w)
+    }
+
+    private func notWatched() {
+        watchedEnd?.cancel()
+        watchedEnd = nil
+        guard watchedByOther else { return }
+        watchedByOther = false
+        onWatched?(false)
     }
 
     /// Asks a Mac on the local network for its charts and processes; through iCloud Drive if it
@@ -875,10 +1016,13 @@ final class OtherMacs {
             guard self.running, self.link === link else { return }
             self.noteRoute(id, via: reply?.via)
             if let reply, reply.info.id == id, let data = reply.history, let h = HistoryStore(copy: data) {
-                self.nearby[id] = NearbyCopy(info: reply.info, history: h, time: Date().timeIntervalSince1970)
+                self.nearby[id] = NearbyCopy(info: reply.info, history: h, time: Date().timeIntervalSince1970,
+                                             until: reply.info.latestTime ?? reply.info.published)
+                self.liveAgain[id] = nil
                 self.rebuildMacs()
             } else {
                 log.notice("local network: no answer from \(id, privacy: .public); asking through iCloud Drive")
+                self.liveAgain[id] = Date().timeIntervalSince1970 + Self.liveRetry
                 self.ask(id, processHistory: false)
             }
             self.onChange?()
@@ -929,6 +1073,10 @@ final class OtherMacs {
             let now = Date().timeIntervalSince1970
             if let p = s.processes { self.lastProcesses = (ShareFolder.trim(p), now) }
             var out = NearbyLink.Reply(info: self.makeInfo(s, now: now), history: r.history ? s.history : nil)
+            if let since = r.since {
+                out.info.recent = Self.readings(s.recent, after: since)
+                self.watched()
+            }
             guard r.processHistory else { reply(out); return }
             guard let make = self.makeProcessCopy else { reply(nil); return }
             make { copy in
