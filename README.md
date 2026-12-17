@@ -55,7 +55,8 @@ _Screenshots use demo history and demo process names._
 - **Your other Macs** (optional, through iCloud Drive): each Mac puts a copy of its charts, top
   processes and process history in iCloud Drive, and the menu shows your other Macs above the
   charts, Process History in a menu next to its ranges. Not live, but looking at one asks it for
-  the latest. See [Other Macs](#other-macs-through-icloud-drive).
+  the latest: straight from it in a second or two when it's on the same network or tailnet
+  (Tailscale), else through iCloud Drive. See [Other Macs](#other-macs-through-icloud-drive).
 - **Optional root mode** to see disk use of system processes (Spotlight, Time Machine, …).
 - Starts at login, no Dock icon (unless the dashboard window is open), stays out of the way.
 
@@ -184,10 +185,35 @@ that copy was made and how old it is (`10:15 · 40 min ago`), and hovering shows
 history, from its last copy; the line under the table says when that copy was made.
 
 - **Not live.** Each Mac publishes a copy every hour, before it sleeps and when the app quits. When
-  you look at a Mac whose copy is older than 5 minutes, your Mac asks it for the latest: the range
-  row says `updating…` until it arrives, usually within a minute or two, since the request and the
-  answer both go through iCloud. A Mac that's asleep, off or offline answers once it's back; after
-  5 minutes the row says `no reply`. Click its name again to ask again (at most every 5 minutes).
+  you look at a Mac whose copy is older than 5 minutes (and that can't be reached directly, below),
+  your Mac asks it for the latest: the range row says `updating…` until it arrives, usually within
+  a minute or two, since the request and the answer both go through iCloud. A Mac that's asleep,
+  off or offline answers once it's back; after 5 minutes the row says `no reply`. Click its name
+  again to ask again (at most every 5 minutes).
+- **On the same network or tailnet it's quicker.** With **Also directly, on the same network or
+  over Tailscale** on (it is unless you turn it off), each Mac also offers its copies on the
+  network (Bonjour, `_macmon-share._tcp`). Looking at a Mac that's there gets its latest charts
+  and processes, or its process history, straight from it, usually in a second or two; click its
+  name again for newer ones (at most every 10 seconds). A Mac that doesn't answer within 15
+  seconds is asked through iCloud Drive instead. What comes over the network stays in memory;
+  nothing extra goes to iCloud Drive. Settings lists a Mac as `on this network` or `over Tailscale`.
+  - **Tailscale**: Bonjour doesn't cross Tailscale (it's multicast, which Tailscale doesn't
+    carry), so each Mac also puts its Tailscale addresses and its port in its copy
+    (`networkHosts` and `networkPort` in `info.json`). A Mac that Bonjour doesn't find is tried
+    there, as long as this Mac is on Tailscale too. Both Macs need Tailscale on and the same
+    tailnet; the app finds Tailscale's addresses itself, nothing to set up. The port stays the
+    same from one launch to the next when it can; a new port or a new Tailscale address goes out
+    with the next copy, published right away.
+  - Only your Macs can connect: each Mac makes a random key and puts it in its copy in iCloud Drive
+    (`networkKey` in `info.json`), and the others use it for an encrypted TLS connection (a
+    pre-shared key, and a new key for each connection). Other devices on the network only see that
+    a Mac offers the service, under its ID. Connections are only taken from the networks the Mac is
+    on, and from Tailscale while it's on Tailscale. So a Mac has to share through iCloud Drive to
+    be found on the network, and after turning this on its key reaches your other Macs with its
+    next copy (published right away when it's on).
+  - macOS asks once for Local Network access (System Settings → Privacy & Security → Local
+    Network). Without it, your Macs use iCloud Drive only. Turning sharing off makes a new key next
+    time, so Macs that had the old one can no longer connect.
 - **What's shared**: the Mac's name, model and app version, its history (a copy of `history.bin`,
   about 270 KB), its latest readings and its top 20 processes by each column. About 270 KB per
   copy, so roughly 7 MB a day for a Mac that's on all day.
@@ -447,7 +473,9 @@ make app                                                          # build into b
 ```
 
 The tests in `Tests/` cover sharing with other Macs (the shared folder, requests and their
-answers, reading a copy of another Mac's history and process history), the history file (buckets, gaps, restart, reading a file from an older
+answers, reading a copy of another Mac's history and process history; on the local network, the
+messages, which addresses connections are taken from, Tailscale's addresses, keeping the port, and
+a real encrypted connection on this Mac, with the right key and a wrong one), the history file (buckets, gaps, restart, reading a file from an older
 version), how process scans are added up and kept by hour and day, and the process history
 database. They use Swift Testing, which the Command Line Tools include, write only to temporary
 folders, and take their times as arguments, so days of scans run in a moment. GitHub Actions runs
@@ -469,7 +497,10 @@ clicks sent through the window, then three window sizes, then minimize and resto
 `MACMON_INDICATOR_HISTORY_DIR=<dir>` keeps a test build away from your real history.
 `MACMON_INDICATOR_SHARE_DIR=<dir>` shares through that folder instead of iCloud Drive, and
 `MACMON_DEBUG_MAC_ID` and `MACMON_DEBUG_MAC_NAME` give a copy of the app another identity: two
-copies with their own history folders, IDs and the same share folder act as two Macs.
+copies with their own history folders, IDs and the same share folder act as two Macs, and find each
+other on the local network too (`dns-sd -B _macmon-share._tcp` lists them). With
+`MACMON_DEBUG_NO_BONJOUR=1` a copy doesn't look with Bonjour, so it reaches the other one through its
+Tailscale address (with Tailscale on).
 `MACMON_DEBUG_RENDER=<dir>` also saves screen captures of the charts during the test.
 `--settings <dir>` renders the Settings window, light and dark.
 `--process-history <dir>` runs the process tracker on a throwaway file with 3 s scans (restarting it

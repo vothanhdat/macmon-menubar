@@ -44,6 +44,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let historyBox = NSButton(checkboxWithTitle: "Keep process history", target: nil, action: nil)
     private let unusualBox = NSButton(checkboxWithTitle: "Notify when an app uses far more CPU than usual", target: nil, action: nil)
     private let shareBox = NSButton(checkboxWithTitle: "Share with my other Macs through iCloud Drive", target: nil, action: nil)
+    private let networkBox = NSButton(checkboxWithTitle: "Also directly, on the same network or over Tailscale", target: nil, action: nil)
     private let macsPopup = NSPopUpButton()
     private let forgetButton = NSButton(title: "Forget…", target: nil, action: nil)
     private var macIDs: [String] = []
@@ -256,6 +257,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         // Without iCloud Drive there is nothing to turn on; turning it off still works.
         let haveDrive = OtherMacs.folder != nil
         shareBox.isEnabled = haveDrive || s.shareWithOtherMacs
+        networkBox.state = s.shareOnLocalNetwork ? .on : .off
+        networkBox.target = self
+        networkBox.action = #selector(networkChanged)
+        networkBox.isEnabled = s.shareWithOtherMacs
         forgetButton.bezelStyle = .rounded
         forgetButton.target = self
         forgetButton.action = #selector(forgetClicked)
@@ -295,6 +300,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             [NSGridCell.emptyContentView, unusualBox],
             [label("Other Macs", bold: true), shareBox],
             [NSGridCell.emptyContentView, note((haveDrive ? "" : "iCloud Drive is off on this Mac. ") + "Every hour, and before this Mac sleeps, puts a copy of its charts and top processes in iCloud Drive (folder MacMon Indicator); its process history goes every 6 hours and before it sleeps. Your other Macs with this on show above the menu's charts and in Process History; looking at one whose copy is older than 5 minutes asks it for the latest. Turning it off removes this Mac's copy.")],
+            [NSGridCell.emptyContentView, networkBox],
+            [NSGridCell.emptyContentView, note("Your other Macs on the same network as this one, or on the same tailnet with Tailscale, get its latest charts, processes and process history straight from it, in a few seconds, and this Mac gets theirs. Only your Macs can connect: each has a key that the others read from its copy in iCloud Drive, along with its Tailscale address, and the connection is encrypted. macOS asks once for Local Network access.")],
             [NSGridCell.emptyContentView, macsRow],
             [label("macmon", bold: true), macmonLabel],
             [NSGridCell.emptyContentView, export],
@@ -448,6 +455,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     @objc private func shareChanged() {
         s.shareWithOtherMacs = shareBox.state == .on
+        networkBox.isEnabled = s.shareWithOtherMacs
+        otherMacsChanged()
+    }
+
+    @objc private func networkChanged() {
+        s.shareOnLocalNetwork = networkBox.state == .on
         otherMacsChanged()
     }
 

@@ -35,8 +35,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var launchRSS: UInt64 = 0
     /// Your other Macs through iCloud Drive, while Settings has it on (OtherMacs.swift).
     private var otherMacs: OtherMacs?
-    /// A short process scan for what OtherMacs publishes, while the menu and window don't scan.
+    /// A short process scan for what OtherMacs publishes (or sends to a Mac on the local network),
+    /// while the menu and window don't scan; and everything waiting for it.
     private var shareScan: ProcessMonitor?
+    private var shareScanWaiters: [(ProcSnapshot?) -> Void] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -303,11 +305,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             om.snapshot = { [weak self] quick, processHistory, done in
                 self?.shareSnapshot(quick: quick, processHistory: processHistory, done: done)
             }
+            om.makeProcessCopy = { [weak self] done in
+                guard let self else { done(.keep); return }
+                self.processHistoryCopy(true, quick: false, done)
+            }
             om.onChange = { [weak self] in self?.otherMacsChanged() }
             otherMacs = om
             om.start()
             log.notice("sharing with other Macs through iCloud Drive")
-        } else if !on, let om = otherMacs {
+        }
+        otherMacs?.useNetwork = Settings.shared.shareOnLocalNetwork
+        if !on, let om = otherMacs {
             om.stop(removeMine: true)
             otherMacs = nil
             otherMacsChanged()
@@ -344,12 +352,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             finish(processMonitor != nil ? lastProcesses : nil)
             return
         }
+        // One scan for everyone asking meanwhile: a publish, and Macs on the local network.
+        shareScanWaiters.append(finish)
+        guard shareScan == nil else { return }
         let pm = ProcessMonitor()
         let end = { [weak self, weak pm] (snap: ProcSnapshot?) in
             guard let self, let pm, self.shareScan === pm else { return }
             pm.stop()
             self.shareScan = nil
-            finish(snap)
+            let waiting = self.shareScanWaiters
+            self.shareScanWaiters = []
+            for w in waiting { w(snap) }
         }
         var scans = 0
         pm.onUpdate = { snap in
@@ -639,7 +652,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             wc.otherMacs = { [weak self] in
                 guard let om = self?.otherMacs else { return [] }
-                return om.macs.map { (id: $0.id, name: $0.info.name, status: om.status($0.id)) }
+                return om.macs.map { m in
+                    let status = [om.connection(m.id) ?? "", om.status(m.id)].filter { !$0.isEmpty }
+                    return (id: m.id, name: m.info.name, status: status.joined(separator: " · "))
+                }
             }
             wc.forgetMac = { [weak self] id in self?.otherMacs?.forget(id) }
             wc.otherMacsChanged()

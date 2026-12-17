@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import IOKit
+import Network
 import SystemConfiguration
 
 /// This Mac, as your other Macs see it (see OtherMacs).
@@ -70,6 +71,13 @@ struct ShareFolder {
         /// When the process history copy in the folder was made; nil: there is none (process
         /// history is off there, or the app is from before it was shared).
         var processHistory: Double? = nil
+        /// The key for connecting to this Mac on the local network (NearbyLink), base64 of 32
+        /// random bytes; nil: it doesn't share there (turned off, or an app from before).
+        var networkKey: String? = nil
+        /// Where to reach this Mac when Bonjour can't find it, as over Tailscale (see NearbyLink):
+        /// the port it listens on and its Tailscale addresses. nil: none.
+        var networkPort: Int? = nil
+        var networkHosts: [String]? = nil
     }
 
     struct Request: Codable, Equatable {
@@ -194,8 +202,12 @@ struct ShareFolder {
     /// Another Mac's process history, from its copy; nil when it has none or it can't be read.
     /// Waits for iCloud to download it.
     func loadProcessHistory(_ id: String) -> ProcessTracker? {
-        guard let packed = try? Data(contentsOf: folder(id).appendingPathComponent(Self.processFile)),
-              let data = try? (packed as NSData).decompressed(using: .lzfse) as Data,
+        (try? Data(contentsOf: folder(id).appendingPathComponent(Self.processFile))).flatMap(Self.processTracker(packed:))
+    }
+
+    /// A process history copy as it is sent (compressed), read; nil when it can't be.
+    static func processTracker(packed: Data) -> ProcessTracker? {
+        guard let data = try? (packed as NSData).decompressed(using: .lzfse) as Data,
               let store = ProcessHistoryStore(copy: data) else { return nil }
         return ProcessTracker(copy: store)
     }
@@ -289,6 +301,13 @@ struct ShareFolder {
 /// Process history goes with every publish except the hourly ones, which send it at most every
 /// `processInterval`: it is bigger, and Process History asks for the latest when it shows a Mac.
 ///
+/// With `useNetwork`, also over the local network (NearbyLink): a Mac found there is asked
+/// directly when you look at it, and answers in seconds; its copies stay in memory here, not in
+/// iCloud Drive. A Mac that doesn't answer is asked through iCloud Drive instead. The key for
+/// connecting to a Mac comes with its copy in iCloud Drive (Info.networkKey), so only Macs that
+/// share through iCloud Drive find each other. So do its port and Tailscale addresses, for Macs on
+/// the same tailnet that Bonjour can't find.
+///
 /// Main thread only; files are read and written on a queue of its own. A change in the folder
 /// (FSEvents) starts a scan, and so does a check every 5 minutes, in case an event is missed.
 final class OtherMacs {
@@ -297,6 +316,10 @@ final class OtherMacs {
     static let minGap: TimeInterval = 120
     /// The hourly publish sends process history when the last copy is this old.
     static let processInterval: TimeInterval = 6 * 3600
+    /// A copy from the local network this new is all there is: looking at the Mac again doesn't ask.
+    static let nearbyFresh: TimeInterval = 10
+    /// A process history copy from the local network is held this long, for Process History to read.
+    static let nearbyKeep: TimeInterval = 60
 
     /// "iCloud Drive/MacMon Indicator", or nil while iCloud Drive is off. MACMON_INDICATOR_SHARE_DIR:
     /// another folder, for testing (two copies of the app with their own MACMON_INDICATOR_HISTORY_DIR
@@ -334,6 +357,18 @@ final class OtherMacs {
     /// right away, without a process scan (before sleep or quit). `processHistory`: with a copy
     /// of process history (or `.remove` while it's off); without, `.keep`.
     var snapshot: ((_ quick: Bool, _ processHistory: Bool, _ done: @escaping (Snapshot) -> Void) -> Void)?
+    /// Main queue: a copy of process history for a Mac on the local network, without waiting on
+    /// the main queue (`.remove`: process history is off; `.keep`: it couldn't be made). Calls
+    /// `done` once, on the main queue.
+    var makeProcessCopy: ((_ done: @escaping (ShareFolder.ProcessCopy) -> Void) -> Void)?
+    /// Also over the local network (Settings; see NearbyLink). Set by the app.
+    var useNetwork = false {
+        didSet {
+            guard useNetwork != oldValue else { return }
+            updateLink()
+            scan() // publishes this Mac's key, or that it has none now (see `scanned`)
+        }
+    }
 
     private let files: ShareFolder
     private let queue = DispatchQueue(label: "MacMonIndicator.otherMacs", qos: .utility)
@@ -362,9 +397,46 @@ final class OtherMacs {
     /// Copies of other Macs' history being shown, with the date of the file they came from.
     private var histories: [String: (date: Date?, store: HistoryStore)] = [:]
 
+    /// The local network, while `useNetwork` is on.
+    private var link: NearbyLink?
+    /// Copies from the local network: charts (the info with its history), kept while shown; and
+    /// process history, held for `nearbyKeep`. `time`: when it came, by this Mac's clock.
+    private struct NearbyCopy {
+        var info: ShareFolder.Info
+        var history: HistoryStore
+        var time: Double
+    }
+    private struct NearbyProcess {
+        /// When that Mac made it; nil: it has none (process history is off there).
+        var made: Double?
+        /// When that Mac answered, by its clock.
+        var asOf: Double
+        var data: Data?
+        var time: Double
+    }
+    private var nearby: [String: NearbyCopy] = [:]
+    private var nearbyProcess: [String: NearbyProcess] = [:]
+    /// Asking over the local network: charts, and process history (with what waits for it).
+    private var chartFetches = Set<String>()
+    private var processFetches: [String: [(Bool) -> Void]] = [:]
+    /// The Macs whose last answer came over Tailscale.
+    private var overTailscale = Set<String>()
+
     // With the ID in the name, two copies of the app testing as two Macs keep theirs apart.
     private static let publishedKey = "otherMacsPublished-\(ThisMac.id)", answeredKey = "otherMacsAnswered-\(ThisMac.id)",
-                       fullKey = "otherMacsPublishedProcesses-\(ThisMac.id)", processCopyKey = "otherMacsProcessCopy-\(ThisMac.id)"
+                       fullKey = "otherMacsPublishedProcesses-\(ThisMac.id)", processCopyKey = "otherMacsProcessCopy-\(ThisMac.id)",
+                       networkKeyKey = "otherMacsNetworkKey-\(ThisMac.id)", publishedNetworkKey = "otherMacsPublishedNetwork-\(ThisMac.id)",
+                       networkPortKey = "otherMacsNetworkPort-\(ThisMac.id)", tailscaleKey = "otherMacsTailscale-\(ThisMac.id)"
+
+    /// This Mac's key for the local network (base64 of 32 random bytes; see NearbyLink): made when
+    /// first needed, kept until sharing is turned off.
+    private static func networkKey() -> String {
+        let d = UserDefaults.standard
+        if let k = d.string(forKey: networkKeyKey), Data(base64Encoded: k)?.count == 32 { return k }
+        let k = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }.base64EncodedString()
+        d.set(k, forKey: networkKeyKey)
+        return k
+    }
 
     init(folder: URL) {
         files = ShareFolder(root: folder, me: ThisMac.id)
@@ -395,6 +467,7 @@ final class OtherMacs {
         // apart while the displays sleep, as after a quiet restart).
         firstPublish = Date().timeIntervalSince1970 + Self.startDelay
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.startDelay + 1) { [weak self] in self?.check() }
+        updateLink()
         check()
     }
 
@@ -411,8 +484,13 @@ final class OtherMacs {
             FSEventStreamRelease(s)
             stream = nil
         }
+        updateLink()
         if removeMine {
-            for k in [Self.publishedKey, Self.fullKey, Self.processCopyKey] { UserDefaults.standard.removeObject(forKey: k) }
+            // A new key next time: Macs that had this one can't connect any more.
+            for k in [Self.publishedKey, Self.fullKey, Self.processCopyKey, Self.networkKeyKey, Self.publishedNetworkKey,
+                      Self.tailscaleKey] {
+                UserDefaults.standard.removeObject(forKey: k)
+            }
             queue.async { [files] in files.remove(files.me) }
         }
     }
@@ -453,13 +531,11 @@ final class OtherMacs {
         case .remove: (lastFull, processCopy) = (now, 0)
         case .write: (lastFull, processCopy) = (now, now)
         }
-        var info = ShareFolder.Info(id: files.me, name: ThisMac.name, model: ThisMac.model, app: TerminalServer.appVersion,
-                                    published: now, hasBattery: s.hasBattery, latest: s.latest?.values ?? [:],
-                                    processes: lastProcesses?.snap, processesTime: lastProcesses?.time, answered: answered)
-        info.processHistory = processCopy > 0 ? processCopy : nil
+        let info = makeInfo(s, now: now)
         lastPublish = now
         let d = UserDefaults.standard
         d.set(now, forKey: Self.publishedKey)
+        d.set(Self.networkSignature(info.networkKey, info.networkPort, info.networkHosts), forKey: Self.publishedNetworkKey)
         d.set(answered, forKey: Self.answeredKey)
         d.set(lastFull, forKey: Self.fullKey)
         d.set(processCopy, forKey: Self.processCopyKey)
@@ -471,6 +547,45 @@ final class OtherMacs {
         if wait { queue.sync(execute: job) } else { queue.async(execute: job) }
         // A request that came while this publish (without process history) was on its way.
         if wantProcessHistory { publishSoon() }
+    }
+
+    /// What this Mac says about itself: in its copy in iCloud Drive, and to Macs on the local network.
+    private func makeInfo(_ s: Snapshot, now: Double) -> ShareFolder.Info {
+        var info = ShareFolder.Info(id: files.me, name: ThisMac.name, model: ThisMac.model, app: TerminalServer.appVersion,
+                                    published: now, hasBattery: s.hasBattery, latest: s.latest?.values ?? [:],
+                                    processes: lastProcesses?.snap, processesTime: lastProcesses?.time, answered: answered)
+        info.processHistory = processCopy > 0 ? processCopy : nil
+        if let link {
+            info.networkKey = Self.networkKey()
+            info.networkPort = link.port.map { Int($0.rawValue) }
+            let hosts = tailscaleHosts()
+            info.networkHosts = hosts.isEmpty ? nil : hosts
+        }
+        return info
+    }
+
+    /// What a copy says about connecting to this Mac, as one string, to tell when it changes.
+    private static func networkSignature(_ key: String?, _ port: Int?, _ hosts: [String]?) -> String {
+        guard let key else { return "" }
+        return "\(key) \(port ?? 0) \((hosts ?? []).joined(separator: ","))"
+    }
+
+    /// The same for this Mac now; nil while it isn't listening yet (it soon is).
+    private func networkSignature() -> String? {
+        guard let link else { return "" }
+        guard let port = link.port else { return nil }
+        let hosts = tailscaleHosts()
+        return Self.networkSignature(Self.networkKey(), Int(port.rawValue), hosts.isEmpty ? nil : hosts)
+    }
+
+    /// This Mac's Tailscale addresses; while Tailscale is off, the last ones seen (Tailscale gives
+    /// a Mac the same ones again), so turning it off and on doesn't publish a copy each time.
+    private func tailscaleHosts() -> [String] {
+        let d = UserDefaults.standard
+        let now = Tailscale.addresses()
+        guard !now.isEmpty else { return d.stringArray(forKey: Self.tailscaleKey) ?? [] }
+        if now != d.stringArray(forKey: Self.tailscaleKey) { d.set(now, forKey: Self.tailscaleKey) }
+        return now
     }
 
     /// Answers requests from other Macs, with process history.
@@ -509,15 +624,18 @@ final class OtherMacs {
         guard running else { return }
         entries = found
         scannedOnce = true
-        macs = found.compactMap { id, e in e.info.map { Mac(id: id, info: $0) } }.sorted { a, b in
-            let c = a.info.name.localizedStandardCompare(b.info.name)
-            return c == .orderedSame ? a.id < b.id : c == .orderedAscending
-        }
         histories = histories.filter { found[$0.key] != nil }
+        nearby = nearby.filter { found[$0.key] != nil }
+        nearbyProcess = nearbyProcess.filter { found[$0.key] != nil }
+        rebuildMacs()
         let now = Date().timeIntervalSince1970
         answer(files.newRequests(found, answered: answered, now: now))
+        // Your other Macs learn how to connect to this Mac (its key, port and Tailscale addresses),
+        // or that they can't now, from its copy.
+        let signature = networkSignature()
+        let networkChanged = signature != nil && signature != (UserDefaults.standard.string(forKey: Self.publishedNetworkKey) ?? "")
         // A no-op while answering's publish runs.
-        if now - lastPublish >= Self.publishInterval, now >= firstPublish {
+        if now - lastPublish >= Self.publishInterval || networkChanged, now >= firstPublish {
             if now - lastFull >= Self.processInterval { wantProcessHistory = true }
             publish()
         }
@@ -528,10 +646,37 @@ final class OtherMacs {
         }
     }
 
-    /// Asks for the latest when you look at a Mac whose copy is old (see ShareFolder.shouldAsk):
-    /// its charts, or with `processHistory` its process history.
+    /// The other Macs by name, each with its newest info (from the local network or iCloud Drive).
+    private func rebuildMacs() {
+        macs = entries.keys.compactMap { id in info(id).map { Mac(id: id, info: $0) } }.sorted { a, b in
+            let c = a.info.name.localizedStandardCompare(b.info.name)
+            return c == .orderedSame ? a.id < b.id : c == .orderedAscending
+        }
+    }
+
+    /// A Mac's newest info: from the local network, or its copy in iCloud Drive.
+    private func info(_ id: String) -> ShareFolder.Info? {
+        let cloud = entries[id]?.info
+        if let n = nearby[id], n.info.published >= (cloud?.published ?? 0) { return n.info }
+        return cloud
+    }
+
+    /// Asks for the latest when you look at a Mac: over the local network when it's there (unless
+    /// its copy from there is newer than `nearbyFresh`), else through iCloud Drive when its copy is
+    /// old (see ShareFolder.shouldAsk). Its charts, or with `processHistory` its process history.
     func lookedAt(_ id: String, processHistory: Bool = false) {
         guard running else { return }
+        if isNearby(id) {
+            let t = processHistory ? nearbyProcess[id]?.time : nearby[id]?.time
+            if let t, Date().timeIntervalSince1970 - t < Self.nearbyFresh { return }
+            if processHistory { fetchProcessHistory(id) { _ in } } else { fetchCharts(id) }
+            return
+        }
+        ask(id, processHistory: processHistory)
+    }
+
+    /// Asks a Mac for the latest through iCloud Drive, if its copy there is old.
+    private func ask(_ id: String, processHistory: Bool) {
         let now = Date().timeIntervalSince1970
         guard ShareFolder.shouldAsk(info: entries[id]?.info, asked: asks.asks[id], now: now, processHistory: processHistory) else { return }
         asks.asks[id] = ShareFolder.Request(token: UUID().uuidString, time: now)
@@ -546,8 +691,17 @@ final class OtherMacs {
     /// How old a Mac's copy is, or that the latest is on its way. With `processHistory`, its
     /// process history's copy; "" when it has none and none was asked for.
     func status(_ id: String, processHistory: Bool = false) -> String {
-        guard let info = entries[id]?.info else { return "" }
+        if processHistory ? processFetches[id] != nil : chartFetches.contains(id) { return "updating…" }
         let now = Date().timeIntervalSince1970
+        let cloud = entries[id]?.info
+        // A copy from the local network that is newer than the one in iCloud Drive.
+        if processHistory, let p = nearbyProcess[id], (p.made ?? p.asOf) >= (cloud?.processHistory ?? 0) {
+            return p.made.map { ShareFolder.ago(now - $0) } ?? ""
+        }
+        if !processHistory, let n = nearby[id], n.info.published >= (cloud?.published ?? 0) {
+            return ShareFolder.ago(now - n.info.published)
+        }
+        guard let info = cloud else { return "" }
         let status = files.status(info, asked: asks.asks[id], now: now)
         guard let t = processHistory ? info.processHistory : info.published else { return status == .asking ? "updating…" : "" }
         return ShareFolder.text(status, published: t, now: now)
@@ -555,27 +709,54 @@ final class OtherMacs {
 
     /// Changes when a Mac publishes again, or its history file arrives after its info.json.
     func version(_ id: String) -> String {
-        let e = entries[id]
-        return "\(e?.info?.published ?? 0)/\(e?.historyDate?.timeIntervalSince1970 ?? 0)"
+        "\(info(id)?.published ?? 0)/\(entries[id]?.historyDate?.timeIntervalSince1970 ?? 0)"
     }
 
     /// Changes when a Mac publishes process history again, or its file arrives after its info.json.
     func processVersion(_ id: String) -> String {
         let e = entries[id]
-        return "\(e?.info?.processHistory ?? 0)/\(e?.processDate?.timeIntervalSince1970 ?? 0)"
+        return "\(e?.info?.processHistory ?? 0)/\(e?.processDate?.timeIntervalSince1970 ?? 0)/\(nearbyProcess[id]?.time ?? 0)"
     }
 
-    /// Another Mac's process history, from its newest copy (nil: none), on the main queue. Not
-    /// kept here: Process History keeps the one it shows.
+    /// Another Mac's process history, from its newest copy (nil: none), on the main queue: one
+    /// just fetched over the local network, else a new one from there when the Mac is there, else
+    /// its copy in iCloud Drive. Not kept here: Process History keeps the one it shows.
     func processHistory(_ id: String, _ done: @escaping (ProcessTracker?) -> Void) {
+        if let p = nearbyProcess[id], Date().timeIntervalSince1970 - p.time < Self.nearbyKeep {
+            read(p.data, done)
+        } else if isNearby(id) {
+            fetchProcessHistory(id) { [weak self] ok in
+                guard let self else { done(nil); return }
+                if ok, let p = self.nearbyProcess[id] { self.read(p.data, done) } else { self.loadProcessHistory(id, done) }
+            }
+        } else {
+            loadProcessHistory(id, done)
+        }
+    }
+
+    private func loadProcessHistory(_ id: String, _ done: @escaping (ProcessTracker?) -> Void) {
         queue.async { [files] in
             let t = files.loadProcessHistory(id)
             DispatchQueue.main.async { done(t) }
         }
     }
 
-    /// A copy of another Mac's history, from its newest file. Main queue.
+    /// Reads a process history copy from the local network (nil: that Mac has none).
+    private func read(_ packed: Data?, _ done: @escaping (ProcessTracker?) -> Void) {
+        guard let packed else { done(nil); return }
+        queue.async {
+            let t = ShareFolder.processTracker(packed: packed)
+            DispatchQueue.main.async { done(t) }
+        }
+    }
+
+    /// A copy of another Mac's history: the one from the local network when it is newer, else from
+    /// its newest file. Main queue.
     func history(_ id: String, _ done: @escaping (HistoryStore?) -> Void) {
+        if let n = nearby[id], n.info.published >= (entries[id]?.info?.published ?? 0) {
+            done(n.history)
+            return
+        }
         let date = entries[id]?.historyDate
         if let c = histories[id], c.date == date { done(c.store); return }
         queue.async { [weak self, files] in
@@ -587,18 +768,183 @@ final class OtherMacs {
         }
     }
 
-    /// Frees the copies nothing shows (when the menu closes).
+    /// Frees the copies nothing shows (when the menu closes). A Mac's copy from the local network
+    /// goes with its info: until it is fetched again, its copy in iCloud Drive is the newest.
     func keepHistories(_ ids: Set<String>) {
         histories = histories.filter { ids.contains($0.key) }
+        let kept = nearby.filter { ids.contains($0.key) }
+        if kept.count != nearby.count {
+            nearby = kept
+            rebuildMacs()
+        }
     }
 
     /// Removes another Mac's copy from iCloud Drive. A Mac that still shares puts it back with its next publish.
     func forget(_ id: String) {
         entries[id] = nil
         histories[id] = nil
+        nearby[id] = nil
+        nearbyProcess[id] = nil
+        overTailscale.remove(id)
         macs.removeAll { $0.id == id }
         queue.async { [files] in files.remove(id) }
         onChange?()
+    }
+
+    // MARK: Local network
+
+    /// A Mac can be asked directly: it is on this network or Tailscale, with a key to connect to it.
+    func isNearby(_ id: String) -> Bool { !endpoints(id).isEmpty }
+
+    /// Where to reach a Mac directly, in the order to try: where Bonjour found it on this network,
+    /// then its Tailscale addresses (while this Mac is on Tailscale too: elsewhere those addresses
+    /// lead somewhere else).
+    private func endpoints(_ id: String) -> [NWEndpoint] {
+        guard let link, networkKey(of: id) != nil else { return [] }
+        var out: [NWEndpoint] = []
+        if let e = link.endpoints[id] { out.append(e) }
+        if let info = info(id), let hosts = info.networkHosts, !hosts.isEmpty,
+           let port = info.networkPort.flatMap({ UInt16(exactly: $0) }).flatMap(NWEndpoint.Port.init(rawValue:)),
+           !Tailscale.addresses().isEmpty {
+            // One address (IPv4 first): a Mac that is off or asleep answers at none of them, and each
+            // costs 5 s before iCloud Drive is asked.
+            if let h = hosts.first(where: Tailscale.isTailscale) { out.append(.hostPort(host: NWEndpoint.Host(h), port: port)) }
+        }
+        return out
+    }
+
+    /// How a Mac is reached directly, for Settings: "on this network" (Bonjour finds it), "over
+    /// Tailscale" (its last answer came that way), or nil.
+    func connection(_ id: String) -> String? {
+        if link?.endpoints[id] != nil, networkKey(of: id) != nil { return "on this network" }
+        return overTailscale.contains(id) ? "over Tailscale" : nil
+    }
+
+    /// Notes which way a Mac's answer came (nil: it didn't).
+    private func noteRoute(_ id: String, via: NWEndpoint?) {
+        if case .hostPort = via { overTailscale.insert(id) } else { overTailscale.remove(id) }
+    }
+
+    private func networkKey(of id: String) -> Data? {
+        guard let k = info(id)?.networkKey.flatMap({ Data(base64Encoded: $0) }), k.count == 32 else { return nil }
+        return k
+    }
+
+    /// Starts or stops the local network to match `useNetwork` (while sharing runs).
+    private func updateLink() {
+        let want = running && useNetwork
+        if want, link == nil, let key = Data(base64Encoded: Self.networkKey()) {
+            let l = NearbyLink(me: files.me, key: key)
+            l.handle = { [weak self] r, reply in
+                guard let self else { reply(nil); return }
+                self.serve(r, reply)
+            }
+            l.onChange = { [weak self] in self?.onChange?() }
+            l.onListening = { [weak self] port in
+                // The same port next time, so the copy in iCloud Drive stays right.
+                UserDefaults.standard.set(Int(port.rawValue), forKey: Self.networkPortKey)
+                self?.scan() // publishes the port if it changed (see `scanned`)
+            }
+            let saved = UserDefaults.standard.integer(forKey: Self.networkPortKey)
+            // MACMON_DEBUG_NO_BONJOUR: Macs are only found through their Tailscale addresses, so two
+            // copies of the app on one Mac (see `folder`) use them.
+            l.start(port: UInt16(exactly: saved).flatMap(NWEndpoint.Port.init(rawValue:)),
+                    browse: ProcessInfo.processInfo.environment["MACMON_DEBUG_NO_BONJOUR"] == nil)
+            link = l
+            log.notice("sharing with other Macs on the local network too")
+        } else if !want, let l = link {
+            l.stop()
+            link = nil
+            nearby = [:]
+            nearbyProcess = [:]
+            overTailscale = []
+            rebuildMacs()
+        }
+    }
+
+    /// Asks a Mac on the local network for its charts and processes; through iCloud Drive if it
+    /// doesn't answer.
+    private func fetchCharts(_ id: String) {
+        let to = endpoints(id)
+        guard !chartFetches.contains(id), !to.isEmpty, let link, let key = networkKey(of: id) else { return }
+        chartFetches.insert(id)
+        onChange?() // "updating…"
+        link.fetch(endpoints: to, id: id, key: key, request: NearbyLink.Request(history: true, processes: true)) { [weak self] reply in
+            guard let self else { return }
+            self.chartFetches.remove(id)
+            guard self.running, self.link === link else { return }
+            self.noteRoute(id, via: reply?.via)
+            if let reply, reply.info.id == id, let data = reply.history, let h = HistoryStore(copy: data) {
+                self.nearby[id] = NearbyCopy(info: reply.info, history: h, time: Date().timeIntervalSince1970)
+                self.rebuildMacs()
+            } else {
+                log.notice("local network: no answer from \(id, privacy: .public); asking through iCloud Drive")
+                self.ask(id, processHistory: false)
+            }
+            self.onChange?()
+        }
+    }
+
+    /// Asks a Mac on the local network for its process history; `done(true)` once it's in
+    /// `nearbyProcess`. Through iCloud Drive if it doesn't answer.
+    private func fetchProcessHistory(_ id: String, _ done: @escaping (Bool) -> Void) {
+        if processFetches[id] != nil {
+            processFetches[id]?.append(done)
+            return
+        }
+        let to = endpoints(id)
+        guard !to.isEmpty, let link, let key = networkKey(of: id) else { done(false); return }
+        processFetches[id] = [done]
+        onChange?() // "updating…"
+        link.fetch(endpoints: to, id: id, key: key, request: NearbyLink.Request(processHistory: true)) { [weak self] reply in
+            guard let self else { return }
+            let waiting = self.processFetches.removeValue(forKey: id) ?? []
+            var ok = false
+            if self.running, self.link === link { self.noteRoute(id, via: reply?.via) }
+            if self.running, self.link === link, let reply, reply.info.id == id {
+                let now = Date().timeIntervalSince1970
+                let made = reply.processHistory == nil ? nil : reply.info.processHistory ?? reply.info.published
+                self.nearbyProcess[id] = NearbyProcess(made: made, asOf: reply.info.published, data: reply.processHistory, time: now)
+                // A few MB: only held for Process History to read.
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.nearbyKeep) { [weak self] in
+                    if self?.nearbyProcess[id]?.time == now { self?.nearbyProcess[id]?.data = nil }
+                }
+                ok = true
+            } else if self.running {
+                log.notice("local network: no answer from \(id, privacy: .public); asking through iCloud Drive")
+                self.ask(id, processHistory: true)
+            }
+            for w in waiting { w(ok) }
+            self.onChange?()
+        }
+    }
+
+    /// Answers one of your other Macs on the local network: what a publish would write, without
+    /// writing it; process history only when asked. Nothing (the asking Mac then asks through
+    /// iCloud Drive) when a copy of process history couldn't be made.
+    private func serve(_ r: NearbyLink.Request, _ reply: @escaping (NearbyLink.Reply?) -> Void) {
+        guard running, let snapshot else { reply(nil); return }
+        snapshot(!r.processes, false) { [weak self] s in
+            guard let self, self.running else { reply(nil); return }
+            let now = Date().timeIntervalSince1970
+            if let p = s.processes { self.lastProcesses = (ShareFolder.trim(p), now) }
+            var out = NearbyLink.Reply(info: self.makeInfo(s, now: now), history: r.history ? s.history : nil)
+            guard r.processHistory else { reply(out); return }
+            guard let make = self.makeProcessCopy else { reply(nil); return }
+            make { copy in
+                switch copy {
+                case .write(let data):
+                    out.info.processHistory = now
+                    out.processHistory = data
+                case .remove:
+                    out.info.processHistory = nil
+                case .keep:
+                    reply(nil)
+                    return
+                }
+                reply(out)
+            }
+        }
     }
 
     // MARK: FSEvents

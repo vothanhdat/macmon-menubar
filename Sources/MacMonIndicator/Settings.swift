@@ -32,6 +32,7 @@ final class Settings {
             "trackProcesses": true,
             "notifyUnusual": false,
             "shareWithOtherMacs": false,
+            "shareOnLocalNetwork": true,
         ])
         showNewCharts()
     }
@@ -159,6 +160,11 @@ final class Settings {
     var shareWithOtherMacs: Bool {
         get { d.bool(forKey: "shareWithOtherMacs") }
         set { d.set(newValue, forKey: "shareWithOtherMacs"); notify() }
+    }
+    /// While sharing with your other Macs: also directly with those on the same local network (NearbyLink.swift).
+    var shareOnLocalNetwork: Bool {
+        get { d.bool(forKey: "shareOnLocalNetwork") }
+        set { d.set(newValue, forKey: "shareOnLocalNetwork"); notify() }
     }
     var macmonPath: String? {
         get { d.string(forKey: "macmonPath") }

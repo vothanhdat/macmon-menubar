@@ -33,6 +33,14 @@
     <array>
         <string>arm64</string>
     </array>
+    <!-- Your other Macs on the same network (NearbyLink.swift): macOS asks before the app can
+         look for them, with this text. -->
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>MacMon Indicator finds your other Macs on this network that share with this one, to get their charts in seconds instead of through iCloud Drive.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_macmon-share._tcp</string>
+    </array>
     <key>NSHumanReadableCopyright</key>
     <string>© 2026 MacMon Indicator contributors. MIT License.</string>
 </dict>
