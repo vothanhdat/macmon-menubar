@@ -283,6 +283,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         menuOpen = true
+        status.tip?.menuOpen = true
         if MemoryProbe.enabled { MemoryProbe.report("menuWillOpen") }
         updateOtherMacs() // iCloud Drive may have been turned on since
         otherMacs?.check()
@@ -293,6 +294,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuDidClose(_ menu: NSMenu) {
         menuOpen = false
+        status.tip?.menuOpen = false
         if MemoryProbe.enabled { MemoryProbe.report("menuDidClose") }
         updateProcessMonitor()
         updateWatchedMacs()
