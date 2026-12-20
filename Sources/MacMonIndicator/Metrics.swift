@@ -37,7 +37,11 @@ struct Sample {
     var diskWriteOps: Float = .nan
     var netIn: Float = .nan        // MB/s over Ethernet and Wi-Fi (needs macmon 0.12)
     var netOut: Float = .nan
+    var storageUsedGB: Float = .nan // startup disk, in GB of 10^9 bytes, as macOS shows storage
+    var storageTotalGB: Float = .nan
 
+    /// What macOS calls available: includes what it clears by itself when space is needed.
+    var storageFreeGB: Float { storageTotalGB - storageUsedGB }
     var ramPct: Float { ramTotalGB > 0 ? ramUsedGB / ramTotalGB * 100 : .nan }
 
     func value(_ s: Series) -> Float {
@@ -64,6 +68,7 @@ struct Sample {
         case .diskWriteOps: return diskWriteOps
         case .netIn: return netIn
         case .netOut: return netOut
+        case .storageUsed: return storageUsedGB
         }
     }
 }
@@ -76,6 +81,7 @@ extension Sample {
         for s in Series.allCases where value(s).isFinite { v[s.csvName] = value(s) }
         if ramTotalGB.isFinite { v["ram_total_gb"] = ramTotalGB }
         if fanMax.isFinite { v["fan_max_rpm"] = fanMax }
+        if storageTotalGB.isFinite { v["storage_total_gb"] = storageTotalGB }
         if batteryMinutes.isFinite { v["battery_min"] = batteryMinutes }
         if batteryWh.isFinite { v["battery_wh"] = batteryWh }
         v["mem_pressure"] = Float(memPressure)
@@ -90,6 +96,7 @@ extension Sample {
         for s in Series.allCases { self[keyPath: s.keyPath] = v[s.csvName] ?? .nan }
         ramTotalGB = v["ram_total_gb"] ?? .nan
         fanMax = v["fan_max_rpm"] ?? .nan
+        storageTotalGB = v["storage_total_gb"] ?? .nan
         batteryMinutes = v["battery_min"] ?? .nan
         batteryWh = v["battery_wh"] ?? .nan
         memPressure = Int(v["mem_pressure"] ?? 0)
@@ -104,6 +111,7 @@ enum Series: Int, CaseIterable {
     case batteryW, batteryPct, cpuTemp, gpuTemp, fan0, fan1, diskRead, diskWrite
     case diskReadOps, diskWriteOps
     case netIn, netOut
+    case storageUsed
 
     /// Where `Sample` keeps it; `Sample.value(_:)` reads the same field (a switch is quicker there).
     var keyPath: WritableKeyPath<Sample, Float> {
@@ -130,6 +138,7 @@ enum Series: Int, CaseIterable {
         case .diskWriteOps: return \.diskWriteOps
         case .netIn: return \.netIn
         case .netOut: return \.netOut
+        case .storageUsed: return \.storageUsedGB
         }
     }
 
@@ -157,6 +166,7 @@ enum Series: Int, CaseIterable {
         case .diskWriteOps: return "disk_write_ops"
         case .netIn: return "net_in_mbs"
         case .netOut: return "net_out_mbs"
+        case .storageUsed: return "storage_used_gb"
         }
     }
 }
@@ -166,6 +176,7 @@ enum Level: Int { case normal, warn, critical }
 /// Metrics that can be placed in the menu bar.
 enum BarMetric: String, CaseIterable {
     case cpu, gpu, ram, ramGB, swap, power, cpuPower, gpuPower, battery, batteryPct, cpuTemp, gpuTemp, fan, disk, diskOps, net
+    case storageUsed, storageFree
 
     var title: String {
         switch self {
@@ -185,6 +196,8 @@ enum BarMetric: String, CaseIterable {
         case .disk: return "Disk read + write"
         case .diskOps: return "Disk operations"
         case .net: return "Network down + up"
+        case .storageUsed: return "Storage used"
+        case .storageFree: return "Storage free"
         }
     }
 
@@ -202,6 +215,8 @@ enum BarMetric: String, CaseIterable {
         case .disk: return "internaldrive"
         case .diskOps: return "internaldrive.fill"
         case .net: return "network"
+        case .storageUsed: return "chart.pie.fill"
+        case .storageFree: return "chart.pie"
         }
     }
 
@@ -217,6 +232,7 @@ enum BarMetric: String, CaseIterable {
         case .disk: return "888M"
         case .diskOps: return "888k"
         case .net: return "888K"
+        case .storageUsed, .storageFree: return "888G"
         }
     }
 
@@ -238,6 +254,8 @@ enum BarMetric: String, CaseIterable {
         case .disk: return Fmt.mbShort(s.diskRead + s.diskWrite)
         case .diskOps: return Fmt.ops(s.diskReadOps + s.diskWriteOps)
         case .net: return Fmt.netShort(s.netIn + s.netOut)
+        case .storageUsed: return Fmt.storage(s.storageUsedGB)
+        case .storageFree: return Fmt.storage(s.storageFreeGB)
         }
     }
 
@@ -277,6 +295,8 @@ enum BarMetric: String, CaseIterable {
         case .disk: return s.diskRead + s.diskWrite
         case .diskOps: return s.diskReadOps + s.diskWriteOps
         case .net: return s.netIn + s.netOut
+        case .storageUsed: return s.storageUsedGB
+        case .storageFree: return s.storageFreeGB
         }
     }
 
@@ -293,6 +313,7 @@ enum BarMetric: String, CaseIterable {
         case .disk: return max(1, a * 0.25)
         case .diskOps: return max(100, a * 0.25)
         case .net: return max(0.02, a * 0.25)
+        case .storageUsed, .storageFree: return a < 10 ? 0.1 : 1
         }
     }
 
@@ -343,6 +364,10 @@ enum Fmt {
     static func gb(_ v: Float) -> String {
         guard v.isFinite else { return dash }
         return v < 9.95 ? String(format: "%.1fG", v) : String(format: "%.0fG", v)
+    }
+    /// Disk space given in GB: "8.5G", "536G", "1.2T".
+    static func storage(_ v: Float) -> String {
+        v >= 999.5 ? String(format: v < 9950 ? "%.1fT" : "%.0fT", v / 1000) : gb(v)
     }
     static func rpmShort(_ v: Float) -> String {
         guard v.isFinite else { return dash }

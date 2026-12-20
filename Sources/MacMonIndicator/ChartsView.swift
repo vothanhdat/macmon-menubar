@@ -5,6 +5,7 @@ enum ChartID: String, CaseIterable {
     // New charts go at the end: Settings shows them once to people who already chose theirs.
     case cpu, gpu, ram, power, battery, temp, fans, disk, diskOps, network, batteryLevel
     case batteryTime, tempFans
+    case storage
 
     var title: String {
         switch self {
@@ -21,6 +22,7 @@ enum ChartID: String, CaseIterable {
         case .batteryLevel: return "Battery level"
         case .batteryTime: return "Battery & time"
         case .tempFans: return "Temp & fans"
+        case .storage: return "Storage"
         }
     }
 }
@@ -56,9 +58,9 @@ struct ChartLayout: Equatable {
 /// labels live there too, so they can show on the hovered chart only.
 final class ChartsView: NSView {
     /// `smart` zooms to the range the data actually covers (at least `minSpan` wide), for slow
-    /// metrics like temperature and RAM. It only applies when "Zoom Temp and RAM" is on in
-    /// Settings; otherwise the `otherwise` scale is used.
-    indirect enum Scale { case fixed(Float), auto(min: Float), ramTotal, fanMax, smart(minSpan: Float, otherwise: Scale) }
+    /// metrics like temperature, RAM and storage. It only applies when "Zoom Temp, RAM and
+    /// Storage" is on in Settings; otherwise the `otherwise` scale is used.
+    indirect enum Scale { case fixed(Float), auto(min: Float), ramTotal, storageTotal, fanMax, smart(minSpan: Float, otherwise: Scale) }
     enum Shape { case up, mirrored(Series), signed }
 
     struct Row {
@@ -1033,8 +1035,8 @@ final class ChartsView: NSView {
         Self.range(scale, avgs, peaks, latest: latest, fit: fitScale)
     }
 
-    /// Visible value range for `scale` over a window's averages and peaks; `fit` is "Zoom Temp and
-    /// RAM". Also used by the terminal view.
+    /// Visible value range for `scale` over a window's averages and peaks; `fit` is "Zoom Temp, RAM
+    /// and Storage". Also used by the terminal view.
     static func range(_ scale: Scale, _ avgs: [Float], _ peaks: [Float], latest: Sample?,
                       fit: Bool) -> (lo: Float, hi: Float, dataMin: Float, dataMax: Float) {
         let maxAbs = { (b: [Float]) in b.lazy.filter(\.isFinite).map { abs($0) }.max() ?? 0 }
@@ -1043,6 +1045,8 @@ final class ChartsView: NSView {
             return (0, v, .nan, .nan)
         case .ramTotal:
             return (0, latest?.ramTotalGB ?? max(1, maxAbs(peaks)), .nan, .nan)
+        case .storageTotal:
+            return (0, (latest?.storageTotalGB).flatMap { $0 > 0 ? $0 : nil } ?? max(1, maxAbs(peaks)), .nan, .nan)
         case .fanMax:
             return (0, (latest?.fanMax).flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 6000, .nan, .nan)
         case .auto(let minV):
@@ -1060,12 +1064,12 @@ final class ChartsView: NSView {
     }
 
     /// Whether the grid labels a chart's scale: only scales that follow the data (power, battery,
-    /// disk) or the Mac (fan max). 0–100% charts, temperature (0–100°) and RAM (0 to total) need
-    /// none. With "Zoom Temp and RAM" on, those show the data's min and max instead.
+    /// disk) or the Mac (fan max). 0–100% charts, temperature (0–100°), RAM and storage (0 to
+    /// total) need none. With "Zoom Temp, RAM and Storage" on, those show the data's min and max instead.
     private static func labelsScale(_ scale: Scale) -> Bool {
         switch scale {
         case .auto, .fanMax: return true
-        case .fixed, .ramTotal: return false
+        case .fixed, .ramTotal, .storageTotal: return false
         case .smart(_, let otherwise): return labelsScale(otherwise)
         }
     }
@@ -1398,6 +1402,15 @@ extension ChartsView {
                 guard fanCount > 0 else { return temp }
                 return temp.with(line: Line(series: fanCount > 1 ? [.fan0, .fan1] : [.fan0], scale: .fanMax,
                                             color: .systemBlue, axisLabel: rpm))
+            case .storage:
+                // The startup disk's used space, 0 to its size, and what is free. The size is the
+                // newest reading's, so past bars show what was free then too.
+                return Row(id: id, series: .storageUsed, shape: .up, scale: .smart(minSpan: 5, otherwise: .storageTotal),
+                           color: .systemBlue, color2: nil) { v, live, c in
+                    let used = v(.storageUsed), total = c.latest?.storageTotalGB ?? .nan
+                    return (Fmt.storage(used) + (live != nil && total.isFinite ? " / " + Fmt.storage(total) : ""),
+                            (total - used).isFinite ? Fmt.storage(max(0, total - used)) + " free" : nil)
+                }.with(axis: Fmt.storage)
             }
         }
     }

@@ -40,7 +40,8 @@ private func window(_ h: HistoryStore, _ tier: Int, _ series: Series = .cpu, now
         #expect(Series.cpu.rawValue == 0)
         #expect(Series.diskWriteOps.rawValue == 19)
         #expect(Series.netOut.rawValue == 21)
-        #expect(Series.allCases.count == 22)
+        #expect(Series.storageUsed.rawValue == 22)
+        #expect(Series.allCases.count == 23)
     }
 
     @Test func bucketKeepsAverageAndPeak() {
@@ -175,7 +176,7 @@ private func window(_ h: HistoryStore, _ tier: Int, _ series: Series = .cpu, now
         for i in 0..<5000 { h.add(sample(t0 + Double(i) * 7, cpu: 1)) }
         h.flush(sync: true)
         #expect(try size() == empty)
-        #expect(empty < 300_000) // "about 273 KB" in the README
+        #expect(empty < 300_000) // "about 285 KB" in the README
     }
 
     @Test func fileThatIsNotOursStartsEmpty() throws {
@@ -300,5 +301,63 @@ private func window(_ h: HistoryStore, _ tier: Int, _ series: Series = .cpu, now
         #expect(row.text({ s.value($0) }, s, .init(latest: s) { s.value($0) }).main == "↓ 14K · ↑ 1.2M/s")
         // A macmon older than 0.12 reports no network: dashes, not zeros.
         #expect(row.text({ Sample().value($0) }, nil, .init(latest: nil) { _ in .nan }).main == "↓ – · ↑ –/s")
+    }
+}
+
+@Suite struct StorageTests {
+    private func sample(used: Float, total: Float) -> Sample {
+        var s = Sample()
+        s.storageUsedGB = used; s.storageTotalGB = total
+        return s
+    }
+
+    @Test func spaceInWords() {
+        #expect(Fmt.storage(.nan) == Fmt.dash)
+        #expect(Fmt.storage(8.54) == "8.5G")
+        #expect(Fmt.storage(536.1) == "536G")
+        #expect(Fmt.storage(999.6) == "1.0T")
+        #expect(Fmt.storage(1995) == "2.0T")
+        #expect(Fmt.storage(16_000) == "16T")
+    }
+
+    @Test func menuBarShowsUsedOrFree() {
+        let s = sample(used: 458.6, total: 994.7)
+        #expect(BarMetric.storageUsed.text(s) == "459G")
+        #expect(BarMetric.storageFree.text(s) == "536G")
+        // Another Mac's older version sends neither.
+        #expect(BarMetric.storageFree.text(Sample()) == Fmt.dash)
+    }
+
+    @Test func chartShowsUsedOfTotalAndFree() throws {
+        let row = try #require(ChartsView.rows(for: [.storage], hasBattery: false, fanCount: 0).first)
+        #expect(row.series == .storageUsed)
+        let s = sample(used: 458.6, total: 994.7)
+        let now = row.text({ s.value($0) }, s, .init(latest: s) { s.value($0) })
+        #expect(now.main == "459G / 995G")
+        #expect(now.detail == "536G free")
+        // A past bar: what was used and free then.
+        let past = row.text({ _ in 400 }, nil, .init(latest: s) { _ in 400 })
+        #expect(past.main == "400G")
+        #expect(past.detail == "595G free")
+        let none = row.text({ Sample().value($0) }, nil, .init(latest: nil) { _ in .nan })
+        #expect(none.main == Fmt.dash)
+        #expect(none.detail == nil)
+    }
+
+    @Test func chartGoesFromZeroToTheDisksSize() throws {
+        let row = try #require(ChartsView.rows(for: [.storage], hasBattery: false, fanCount: 0).first)
+        let full = ChartsView.range(row.scale, [458], [459], latest: sample(used: 458, total: 994.7), fit: false)
+        #expect(full.lo == 0 && full.hi == 994.7)
+        // Without the size (another Mac's older version), up to the highest value.
+        #expect(ChartsView.range(row.scale, [458], [459], latest: Sample(), fit: false).hi == 459)
+        // "Zoom Temp, RAM and Storage": around the data, at least 5 GB.
+        let fit = ChartsView.range(row.scale, [458], [459], latest: nil, fit: true)
+        #expect(fit.lo > 450 && fit.hi < 466 && fit.hi - fit.lo >= 5)
+    }
+
+    @Test func readsThisMacsDisk() {
+        let d = SystemSensors.startupDisk()
+        #expect(d.total > 0)
+        #expect(d.used > 0 && d.used <= d.total)
     }
 }

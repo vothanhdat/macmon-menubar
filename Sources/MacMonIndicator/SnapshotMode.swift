@@ -124,6 +124,8 @@ enum SnapshotMode {
             // A download now and then; uploads stay small.
             d.netIn = 0.02 + 0.4 * wave(t, 600) + (Int(t / 10) % 31 == 0 ? 12 : 0)
             d.netOut = 0.01 + 0.08 * wave(t, 380) + (Int(t / 10) % 31 == 0 ? 0.6 : 0)
+            // Fills up slowly, with builds and caches coming and going.
+            d.storageUsedGB = s.storageUsedGB * (0.99 - 0.06 * Float((now - t) / (7 * 86400)) + 0.01 * wave(t, 30000))
             h.add(d)
             t += now - t > 3600 ? 120 : 10
         }
@@ -529,7 +531,7 @@ enum SnapshotMode {
         s.batteryMinutes = 185; s.batteryWh = 70; s.onAC = false
         s.cpuTemp = 42; s.gpuTemp = 41; s.fan0 = 0; s.fan1 = 0; s.fanMax = 5777; s.fanCount = 2
         s.diskRead = 0.1; s.diskWrite = 0.3; s.diskReadOps = 2; s.diskWriteOps = 96
-        s.netIn = 0.014; s.netOut = 0.006
+        s.netIn = 0.014; s.netOut = 0.006; s.storageUsedGB = 612; s.storageTotalGB = 994.7
         seedDemoHistory(history, like: s)
         history.add(s)
 

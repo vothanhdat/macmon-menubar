@@ -2,11 +2,12 @@ import Foundation
 import IOKit
 import IOKit.ps
 
-/// Sensors macmon does not report: total disk throughput and operations, and battery power.
-/// Uses public IOKit registry properties only; no root needed.
+/// Sensors macmon does not report: total disk throughput and operations, disk space, and battery
+/// power. Uses public IOKit registry properties and volume attributes only; no root needed.
 /// Not thread-safe: call from one queue.
 final class SystemSensors {
     private var lastDisk: (read: UInt64, write: UInt64, readOps: UInt64, writeOps: UInt64, time: TimeInterval)?
+    private var lastStorage: (used: Float, total: Float, time: TimeInterval)?
     private let battery: io_service_t
 
     init() {
@@ -47,6 +48,28 @@ final class SystemSensors {
         let dt = now - last.time
         let rate = { (a: UInt64, b: UInt64) in Float(Double(a - b) / dt) }
         return (rate(r, last.read) / 1e6, rate(w, last.write) / 1e6, rate(ro, last.readOps), rate(wo, last.writeOps))
+    }
+
+    /// Used and total space of the startup disk, in GB (10^9 bytes). Read every 30 seconds: asking
+    /// macOS how much it could clear takes about 5 ms, and space changes slowly.
+    func readStorage(now: TimeInterval) -> (used: Float, total: Float) {
+        // abs: also when the clock was set back.
+        if let last = lastStorage, abs(now - last.time) < 30 { return (last.used, last.total) }
+        let s = Self.startupDisk()
+        lastStorage = (s.used, s.total, now)
+        return s
+    }
+
+    /// Free is what Finder and System Settings call available: it includes purgeable space, which
+    /// macOS clears by itself when something needs it. `df` leaves that out and shows less.
+    static func startupDisk() -> (used: Float, total: Float) {
+        // A new URL each time: a URL keeps the values it has read.
+        let v = try? URL(fileURLWithPath: "/").resourceValues(forKeys: [
+            .volumeTotalCapacityKey, .volumeAvailableCapacityKey, .volumeAvailableCapacityForImportantUsageKey])
+        guard let v, let total = v.volumeTotalCapacity, total > 0, let free = v.volumeAvailableCapacity else { return (.nan, .nan) }
+        // 0 when macOS can't say; then what is free right now.
+        let available = max(Double(v.volumeAvailableCapacityForImportantUsage ?? 0), Double(free))
+        return (Float(max(0, Double(total) - available) / 1e9), Float(Double(total) / 1e9))
     }
 
     /// Battery power (W, + charging / − discharging), level (%), whether external power is connected,

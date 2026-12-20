@@ -83,7 +83,7 @@ final class Settings {
         get { (d.stringArray(forKey: "chartIDs") ?? []).compactMap(ChartID.init(rawValue:)) }
         set { d.set(newValue.map(\.rawValue), forKey: "chartIDs"); notify() }
     }
-    /// Zoom the Temp and RAM charts to the range their data covers (off: fixed 0–100° / 0–total).
+    /// Zoom the Temp, RAM and Storage charts to the range their data covers (off: fixed 0–100° / 0–total).
     var zoomCharts: Bool {
         get { d.bool(forKey: "zoomCharts") }
         set { d.set(newValue, forKey: "zoomCharts"); notify() }

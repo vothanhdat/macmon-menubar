@@ -42,6 +42,7 @@ _Screenshots use demo history and demo process names._
   the temperature with the fans' speed as a line over it, so you see the fans answer the heat.
 - **Network** received and sent per second, over Ethernet and Wi-Fi, as a chart and as a menu bar
   value.
+- **Storage**: used and free space of the startup disk, as a chart and as menu bar values.
 - **Process History** (in the menu): every 5 minutes, in the background, the app adds up what each
   app and program used: running time, launches, average lifetime, copies running at once, CPU time,
   CPU energy and average power, average and peak memory, disk read and written, network received and sent. Programs are kept by
@@ -289,14 +290,14 @@ How it stays small:
   have been asleep for a minute, the app saves its history, launches a fresh copy of itself and
   quits. Nobody sees the menu bar item go and come back, and memory returns to launch level
   (about 11 MB footprint, 75 MB RSS). Turn it off with **Settings → Free memory while the display sleeps**.
-- **History is one fixed-size memory-mapped file** (~273 KB, never grows). Writing a sample is just a
+- **History is one fixed-size memory-mapped file** (~285 KB, never grows). Writing a sample is just a
   memory write, and the file is flushed once a minute.
 
 ## How it works
 
 ```
 macmon pipe -i <ms> ──JSON lines──▶ MacMonIndicator.app
-                                     ├─ + disk throughput and operations, battery watts and time left (IOKit, no root)
+                                     ├─ + disk throughput and operations, disk space, battery watts and time left (no root)
                                      ├─ status item (two-line grid)
                                      ├─ history: 6 round-robin tiers in history.bin
                                      │    1m @1s · 5m @5s · 1h @10s · 24h @4min · 7d @30min · 30d @2h  (avg + max)
@@ -439,12 +440,16 @@ sudo rm -f /Library/LaunchDaemons/local.MacMonIndicator.helper.plist /Library/Pr
 - **Network** counts Ethernet and Wi-Fi, received on top and sent below. Loopback and tunnels are
   left out, so VPN traffic is counted once, on the interface that carries it. The numbers come
   from macmon 0.12 or later (the bundled one is); with an older macmon the chart stays empty.
-- **Chart scales**: CPU, GPU, Battery level and Battery & time use 0–100%, Temp and Temp & fans 0–100°, RAM 0 to
-  total, and Fans and the fan line 0 to the fans' top speed. Power, Battery, Disk, Disk ops and Network go from 0 to a round number above the highest
+- **Storage** is the startup disk, in GB of 10⁹ bytes as in Finder, read every 30 seconds. Free is
+  what Finder calls available: it includes purgeable space (local Time Machine snapshots, caches),
+  which macOS clears by itself when something needs it, so it can be well above what `df` shows.
+  Another Mac running an older version shows no data here.
+- **Chart scales**: CPU, GPU, Battery level and Battery & time use 0–100%, Temp and Temp & fans 0–100°, RAM and
+  Storage 0 to total, and Fans and the fan line 0 to the fans' top speed. Power, Battery, Disk, Disk ops and Network go from 0 to a round number above the highest
   value in view (Disk ops at least 1000, Network at least 100 KB/s); the disk and network charts
   use one scale for their top and bottom halves, so equal heights mean equal amounts. Small labels in the chart's corners show the scale
-  of Power, Battery, Disk, Disk ops, Network, Fans and the fan line. Turn on **Settings → Zoom Temp and RAM**
-  to scale those (Temp & fans too) to the range their data covers; their labels then show the highest and lowest
+  of Power, Battery, Disk, Disk ops, Network, Fans and the fan line. Turn on **Settings → Zoom Temp, RAM
+  and Storage** to scale those (Temp & fans too) to the range their data covers; their labels then show the highest and lowest
   values in view. A dashed red line marks your warning limit whenever it falls inside the visible
   range.
 - **Warning colors** in the charts follow the value, not the bar's height, so they mean the same on

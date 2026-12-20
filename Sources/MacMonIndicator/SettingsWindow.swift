@@ -18,7 +18,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var chartPopups: [NSPopUpButton] = []
     private let columnsPopup = NSPopUpButton()
     private let valuePopup = NSPopUpButton()
-    private let zoomBox = NSButton(checkboxWithTitle: "Zoom Temp and RAM", target: nil, action: nil)
+    private let zoomBox = NSButton(checkboxWithTitle: "Zoom Temp, RAM and Storage", target: nil, action: nil)
     private let heightSlider = NSSlider(value: 30, minValue: Double(ChartLayout.heightRange.lowerBound),
                                         maxValue: Double(ChartLayout.heightRange.upperBound), target: nil, action: nil)
     private let heightLabel = NSTextField(labelWithString: "")
@@ -135,7 +135,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         zoomBox.state = s.zoomCharts ? .on : .off
         zoomBox.target = self
         zoomBox.action = #selector(zoomChanged)
-        zoomBox.toolTip = "Scale the Temp and RAM charts to the range of their data, so small changes are visible."
+        zoomBox.toolTip = "Scale the Temp, RAM and Storage charts to the range of their data, so small changes are visible."
         let chartOptions = NSStackView(views: [columnsPopup, valuePopup, zoomBox])
         chartOptions.spacing = 8
 

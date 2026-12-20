@@ -385,6 +385,7 @@ extension TerminalServer {
             values["ram_total_gb"] = finite(l.ramTotalGB)
             values["mem_pressure"] = Float(l.memPressure)
             values["fan_max_rpm"] = finite(l.fanMax)
+            values["storage_total_gb"] = finite(l.storageTotalGB)
             values["on_ac"] = l.onAC ? 1 : 0
         }
 

@@ -206,6 +206,9 @@ private final class LineReader {
         s.diskWrite = disk.write
         s.diskReadOps = disk.readOps
         s.diskWriteOps = disk.writeOps
+        let storage = sensors.readStorage(now: s.time)
+        s.storageUsedGB = storage.used
+        s.storageTotalGB = storage.total
         if let b = sensors.readBattery() {
             s.batteryW = b.watts
             s.batteryPct = b.pct

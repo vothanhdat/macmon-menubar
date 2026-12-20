@@ -35,13 +35,14 @@ import Testing
     @Test func sampleValuesRoundTrip() {
         var s = Sample()
         for (i, series) in Series.allCases.enumerated() { s[keyPath: series.keyPath] = Float(i) + 0.5 }
-        s.ramTotalGB = 24; s.fanMax = 5000; s.memPressure = 2; s.fanCount = 2; s.onAC = false
+        s.ramTotalGB = 24; s.fanMax = 5000; s.storageTotalGB = 995; s.memPressure = 2; s.fanCount = 2; s.onAC = false
         // The key path and value(_:) agree for every series.
         for series in Series.allCases { #expect(s.value(series) == s[keyPath: series.keyPath]) }
         let back = Sample(values: s.values, time: t0)
         for series in Series.allCases { #expect(back.value(series) == s.value(series)) }
         #expect(back.time == t0)
         #expect(back.ramTotalGB == 24 && back.fanMax == 5000 && back.memPressure == 2 && back.fanCount == 2 && !back.onAC)
+        #expect(back.storageTotalGB == 995)
         // What isn't available stays out, and comes back as not available.
         #expect(Sample().values["cpu_pct"] == nil)
         #expect(Sample(values: [:], time: t0).cpu.isNaN)
